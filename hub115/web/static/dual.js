@@ -571,7 +571,7 @@
         const s = view.src || { kind: "115" };
         const prov = B.provKeyOf(s);
         const fid = B.folderIdOfView(view);
-        const lim = st.limit || 100;
+        const lim = dualLimitOf(view);
 
         let hydrated = false;
         if (!force) {
@@ -1150,14 +1150,23 @@
         }).join("");
     }
 
+    function dualLimitOf(view) {
+        const n = Math.floor(Number(view && view.limit || 0));
+        if (Number.isFinite(n) && n >= 1 && n <= 200) return n;
+        const stLim = Math.floor(Number((B.state() && B.state().limit) || 100));
+        return (Number.isFinite(stLim) && stLim >= 1 && stLim <= 200) ? stLim : 100;
+    }
+
     function renderDualPager() {
         const pagesEl = $("#dpPages");
         const totEl = $("#dpTotalText");
         const tagEl = $("#dpCacheTag");
+        const dpPs = $("#dpPageSize");
         const view = getDualView();
         if (!pagesEl || !view) return;
-        const st = B.state();
-        const lim = st.limit || 100;
+        const lim = dualLimitOf(view);
+        if (dpPs && H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, lim, (n) => `每页 ${n} 条`);
+        else if (dpPs) dpPs.value = String(lim);
         const s = view.src || { kind: "115" };
 
         if (s.kind === "gd") {
@@ -1494,12 +1503,13 @@
             return;
         }
 
-        const lim = st.limit || 100;
+        const mainLim = st.limit || 100;
+        const dualLim = dualLimitOf(dualView);
         const anyFlat = !!(st.flatMode || dualView.flatMode || (dualView.expanded && dualView.expanded.size > 0));
         const mainItems = anyFlat ? B.visibleItems() : (st.items || []);
         const dualItems = anyFlat ? dualVisibleItems(dualView) : (dualView.items || []);
-        const mainComplete = isViewComplete(st, lim);
-        const dualComplete = isViewComplete(dualView, lim);
+        const mainComplete = isViewComplete(st, mainLim);
+        const dualComplete = isViewComplete(dualView, dualLim);
 
         const dualIdx = new Map();
         for (const it of dualItems) {
@@ -1743,15 +1753,26 @@
         }
 
         if (srcProv !== dstProv) {
-            return { ok: false, reason: "仅支持同一账号或同一挂载存储内跨栏操作（跨账号秒传暂未开放）" };
+            if (dstKind === "mount" && dualView.src && dualView.src.mountReadOnly) {
+                return { ok: false, reason: "对侧挂载存储为只读模式，不可写入" };
+            }
+            if (mode === "move") {
+                if (srcKind === "gd") return { ok: false, reason: "Google Drive 源暂不支持跨存储移动，请改用「复制到对侧目录」" };
+                if (ctx.prov === "mount_ro") return { ok: false, reason: "当前挂载存储为只读模式，不可移动，请改用复制" };
+                if (ctx.anyLocked) return { ok: false, reason: "所选项包含受保护的 Emby 映射根目录，不可移动" };
+            }
+            return { ok: true, dstCid, dstProv, dstSrc: dualView.src, cross: true };
         }
-        if (srcKind === "gd") return { ok: false, reason: "Google Drive 为只读授权，不可复制或移动" };
+        if (srcKind === "gd") {
+            if (mode === "move") return { ok: false, reason: "Google Drive 为只读源，不可移动" };
+            return { ok: true, dstCid, dstProv, dstSrc: dualView.src, cross: true };
+        }
         if (srcKind === "mount") {
-            if (mode === "copy") return { ok: false, reason: "挂载存储暂不支持复制操作" };
-            if (ctx.prov === "mount_ro") return { ok: false, reason: "当前挂载存储为只读模式" };
+            if (ctx.prov === "mount_ro" && mode === "move") return { ok: false, reason: "当前挂载存储为只读模式" };
+            if (dualView.src && dualView.src.mountReadOnly) return { ok: false, reason: "对侧挂载存储为只读模式" };
         }
         if (mode === "copy" && (srcKind === "115" || srcKind === "p115") && !ctx.openReady) {
-            return { ok: false, reason: "复制依赖 115 OpenAPI 授权，请先在账号设置中授权" };
+            return { ok: false, reason: "同账号 115 复制依赖 OpenAPI 授权，请先在账号设置中授权" };
         }
         if (mode === "move" && ctx.anyLocked) {
             return { ok: false, reason: "所选项包含受保护的 Emby 映射根目录，不可移动" };
@@ -1767,13 +1788,13 @@
             if (srcKind === "mount") {
                 const p = String(it.id || "");
                 if (p && (dstCid === p || dstCid.startsWith(p + "/"))) {
-                    return { ok: false, reason: `不能将「${it.name}」移动到自身或其子目录` };
+                    return { ok: false, reason: `不能将「${it.name}」${mode === "copy" ? "复制" : "移动"}到自身或其子目录` };
                 }
             } else if (dstAncSet.has(String(it.id))) {
                 return { ok: false, reason: `不能将「${it.name}」${mode === "copy" ? "复制" : "移动"}到自身或其子目录` };
             }
         }
-        return { ok: true, dstCid, dstProv };
+        return { ok: true, dstCid, dstProv, dstSrc: dualView.src, cross: srcKind === "mount" && mode === "copy" };
     }
 
     function runXfer(mode, ctx) {
@@ -1787,10 +1808,19 @@
             B.openRapidModal(items, { dstCid: chk.dstCid });
             return;
         }
-        if (mode === "copy") {
-            DS.pendingCopyTarget = { prov: chk.dstProv, cid: chk.dstCid, until: Date.now() + 60000 };
+        if (!chk.cross && typeof B.directSameStorageOp === "function") {
+            const dv = getDualView();
+            B.directSameStorageOp(mode, items.map((x) => x.id), chk.dstCid, dv ? dv.scope : null, dv ? dv.path : []);
+            return;
         }
-        B.openMoveModal(items.map((x) => x.id), mode, { dstCid: chk.dstCid });
+        if (chk.cross && typeof B.directCrossStorageOp === "function") {
+            const dt = getDualTarget();
+            if (dt) {
+                B.directCrossStorageOp(mode, items.map((x) => x.id), dt);
+                return;
+            }
+        }
+        B.openMoveModal(items.map((x) => x.id), mode, { dstCid: chk.dstCid, dstSrc: chk.dstSrc });
     }
 
     function openFolderInDual(it) {
@@ -1837,10 +1867,15 @@
             group: "org",
             bar: false,
             more: true,
-            provs: ["115", "p115", "mount"],
-            visible: () => isDualEffective(),
+            provs: ["115", "p115", "mount", "mount_ro", "gd"],
+            visible: (c) => {
+                if (!isDualEffective()) return false;
+                const dv = getDualView();
+                if (c && c.prov === "gd" && dv && dv.src && dv.src.kind === "115") return false;
+                return true;
+            },
             enabled: (c) => canXfer("copy", c).ok,
-            tip: (c) => { const r = canXfer("copy", c); return r.ok ? "打开复制弹窗并预置对侧目录" : r.reason; },
+            tip: (c) => { const r = canXfer("copy", c); return r.ok ? "打开复制弹窗并预置对侧存储与目录" : r.reason; },
             run: (c) => runXfer("copy", c),
         });
         B.registerAction({
@@ -1866,7 +1901,11 @@
             bar: false,
             more: true,
             provs: ["gd"],
-            visible: () => isDualEffective(),
+            visible: () => {
+                if (!isDualEffective()) return false;
+                const dv = getDualView();
+                return !!(dv && dv.src && dv.src.kind === "115");
+            },
             enabled: (c) => canXfer("rapid", c).ok,
             tip: (c) => { const r = canXfer("rapid", c); return r.ok ? "预置对侧 115 主账号目录创建秒传任务" : r.reason; },
             run: (c) => runXfer("rapid", c),
@@ -2431,7 +2470,7 @@
                 if (!mainTr) return;
                 if (clickedChk) {
                     const chk = mainTr.querySelector("input[data-drvchk]");
-                    if (chk) chk.click();
+                    if (chk) chk.dispatchEvent(new MouseEvent("click", evtInit));
                 } else {
                     mainTr.dispatchEvent(new MouseEvent("click", evtInit));
                 }
@@ -2484,11 +2523,41 @@
             if (ev.key !== "Enter" || !ev.target || ev.target.id !== "dpGoInp") return;
             const view = getDualView();
             if (!view || (view.src && view.src.kind === "gd")) return;
-            const tp = Math.max(1, Math.ceil(Number(view.total || 0) / (B.state().limit || 100)));
+            const tp = Math.max(1, Math.ceil(Number(view.total || 0) / dualLimitOf(view)));
             const p = parseGoPage ? parseGoPage(ev.target.value, tp) : 0;
             if (!p || p === view.page) return;
             view.page = p;
             fetchDualPage({ force: false });
+        });
+        const dpPs = $("#dpPageSize");
+        if (dpPs && H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, dualLimitOf(getDualView()), (n) => `每页 ${n} 条`);
+        dpPs?.addEventListener("change", async (ev) => {
+            const view = getDualView();
+            if (!view) return;
+            const raw = ev.target.value;
+            const curLim = dualLimitOf(view);
+            let lim;
+            if (raw === "custom") {
+                lim = await H.promptPageSize({ title: "当前标签页每页条数", current: curLim, min: 1, max: 200, unit: "条" });
+                if (!lim) {
+                    if (H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, curLim, (n) => `每页 ${n} 条`);
+                    return;
+                }
+            } else {
+                lim = Math.floor(Number(raw || 100));
+            }
+            const nextLim = (Number.isFinite(lim) && lim >= 1 && lim <= 200) ? lim : 100;
+            view.limit = nextLim;
+            if (H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, nextLim, (n) => `每页 ${n} 条`);
+            if (view.src && view.src.kind === "gd") {
+                view.src.pageToken = "";
+                view.src.tokenStack = [];
+            } else {
+                view.page = 1;
+            }
+            view.expKey = "";
+            B.persistTabs();
+            fetchDualPage({ silent: false });
         });
 
         // 监听 drive.js 发出的轻量事件
@@ -2499,19 +2568,6 @@
         });
         document.addEventListener("hubdrive:rows", () => {
             if (isDualEffective() && DS.diff) recomputeAndApplyDiff();
-        });
-        document.addEventListener("hubdrive:limit", () => {
-            if (!isDualEffective()) return;
-            const view = getDualView();
-            if (!view) return;
-            if (view.src && view.src.kind === "gd") {
-                view.src.pageToken = "";
-                view.src.tokenStack = [];
-            } else {
-                view.page = 1;
-            }
-            view.expKey = "";
-            fetchDualPage({ silent: false });
         });
         document.addEventListener("hubdrive:tabs", (ev) => {
             const detail = (ev && ev.detail) || {};
@@ -2625,22 +2681,6 @@
                     if (isDualEffective()) { ev.preventDefault(); $("#dpDiffBtn")?.click(); }
                     return;
                 }
-                if (k === "c" || k === "C") {
-                    if (isDualEffective()) {
-                        ev.preventDefault();
-                        const st = B.state();
-                        const ctx = buildMiniCtx();
-                        runXfer(st.src && st.src.kind === "gd" ? "rapid" : "copy", ctx);
-                    }
-                    return;
-                }
-                if (k === "m" || k === "M") {
-                    if (isDualEffective()) {
-                        ev.preventDefault();
-                        runXfer("move", buildMiniCtx());
-                    }
-                    return;
-                }
             }
         });
 
@@ -2667,11 +2707,41 @@
         }
     }
 
+    function getDualTarget() {
+        if (!isDualEffective()) return null;
+        const view = getDualView();
+        if (!view || view.searchMode) return null;
+        const s = view.src || { kind: "115" };
+        const cid = B.folderIdOfView(view);
+        const nodes = Array.isArray(view.path) ? view.path.slice() : [];
+        let pathStr = "/";
+        if (s.kind === "mount") {
+            const mp = String(cid || "").replace(/^\/+/, "");
+            pathStr = mp ? ("/" + mp) : "/";
+        } else if (s.kind === "gd") {
+            pathStr = nodes.length ? ("/" + nodes.map((n) => n.name).join("/")) : "/我的云端硬盘";
+        } else {
+            pathStr = nodes.length ? ("/" + nodes.map((n) => n.name).join("/")) : "/";
+        }
+        return {
+            prov: B.provKeyOf(s),
+            kind: s.kind,
+            cid,
+            src: B.cloneSrc(s),
+            path: nodes,
+            pathStr,
+            label: rootLabelOf(view),
+            readOnly: !!(s.kind === "mount" && s.mountReadOnly),
+            scope: view.scope || null,
+        };
+    }
+
     window.HubDual = {
         isDual: isDualEffective,
         isDualPref,
         mainSlot: () => DS.mainSlot,
         dualBadge,
+        getDualTarget,
         setLayout,
         swapPositions,
         showTabInDual,
@@ -2680,6 +2750,7 @@
         moveTabToOtherPane,
         activateDual,
         refresh: () => fetchDualPage({ force: true }),
+        refreshSilent: () => fetchDualPage({ force: true, silent: true }),
     };
 
     init();

@@ -7,6 +7,7 @@
 
     const REFRESH_MS = 60000;
     const MAX_RECENT = 4;
+    const OFF_BATCH_SIZE = 50;
     const OFF_PSIZE_KEY = "hub115_off_psize";
     const SH_PSIZE_KEY = "hub115_sh_psize";
     const RC_PSIZE_KEY = "hub115_rc_psize";
@@ -407,9 +408,12 @@
         const strmLine = S.kind === "115"
             ? (t.strm && t.strm.generates ? `<br>位于映射「${esc(t.strm.mapping)}」，入库后将自动生成 STRM` : "<br><span class='hint'>该目录不在 Emby 映射内，不会生成 STRM</span>")
             : `<br>账号：<b>${esc(S.accLabel)}</b>`;
+        const batchNote = (title === "添加云下载任务" && count > OFF_BATCH_SIZE)
+            ? `（将自动分 <b>${Math.ceil(count / OFF_BATCH_SIZE)}</b> 批顺序提交，每批最多 ${OFF_BATCH_SIZE} 条）`
+            : "";
         const ok = await confirmDlg(
             title,
-            `保存到 <b class="mono">${esc(t.path)}</b><br>共 <b>${count}</b> 项${strmLine}<br><span class='hint'>只新增内容，不会改动或覆盖已有文件。</span>`,
+            `保存到 <b class="mono">${esc(t.path)}</b><br>共 <b>${count}</b> 项${batchNote}${strmLine}<br><span class='hint'>只新增内容，不会改动或覆盖已有文件。</span>`,
             { ok: "确认提交" }
         );
         if (!ok) return null;
@@ -647,8 +651,29 @@
             box.innerHTML = "";
             return;
         }
+        let nAdded = 0, nExists = 0, nFailed = 0, nUnk = 0, nPending = 0;
+        items.forEach((it) => {
+            const st = it.result ? it.result.status : "";
+            if (!st) nPending++;
+            else if (st === "added") nAdded++;
+            else if (st === "exists") nExists++;
+            else if (st === "failed") nFailed++;
+            else nUnk++;
+        });
+        const parts = [`共 ${items.length} 条`];
+        if (nAdded) parts.push(`已添加 ${nAdded}`);
+        if (nExists) parts.push(`已存在 ${nExists}`);
+        if (nFailed) parts.push(`失败 ${nFailed}`);
+        if (nUnk) parts.push(`结果不明 ${nUnk}`);
+        if (nPending) parts.push(`待提交 ${nPending}`);
+        const sumBar = items.length > 1
+            ? `<div class="lk-res-row" style="background:var(--panel-2);font-weight:600;position:sticky;top:0;z-index:1">
+                <span class="hint">${esc(parts.join(" · "))}</span>
+                ${nFailed > 1 && !S.off.submitting ? `<button class="btn btn-ghost btn-xs" type="button" data-offretry-failed="1">重试全部失败 (${nFailed})</button>` : ""}
+            </div>`
+            : "";
         box.style.display = "";
-        box.innerHTML = items.map((it, i) => {
+        box.innerHTML = sumBar + items.map((it, i) => {
             const res = it.result;
             const b = res ? badge(RESULT_META[res.status] || ["未知", "b-gray"]) : badge(["待提交", "b-gray"]);
             const msg = res ? esc(res.message || "") : "";
@@ -670,33 +695,86 @@
         if (ta) setTimeout(() => ta.focus(), 60);
     }
 
+    function isBatchFatalResult(res) {
+        if (!res || res.status !== "failed") return false;
+        const msg = String(res.message || "");
+        return /触发风控|要求验证|配额已用完|空间不足|重新登录|已过期|未登录/.test(msg);
+    }
+
     async function submitOfflineBatch(list, resubmit) {
-        if (!list.length) return;
+        if (!list.length || S.off.submitting) return;
         const t = await confirmSave("添加云下载任务", list.length);
         if (!t) return;
         const btn = $("#offSubmitBtn");
+        const origLabel = btn ? btn.textContent : "开始下载";
+        S.off.submitting = true;
+        list.forEach((it) => { it.result = null; });
+        renderOfflineSubmitRes();
         if (btn) btn.disabled = true;
+        const totalBatches = Math.ceil(list.length / OFF_BATCH_SIZE);
+        let doneCount = 0;
+        let abortedReason = "";
         try {
-            const results = await submitApi("offline/add", {
-                cid: t.cid,
-                path: t.path,
-                urls: list.map((x) => x.url),
-                resubmit: !!resubmit,
-            });
-            if (!results) return;
-            results.forEach((res) => {
-                if (list[res.url_index]) list[res.url_index].result = res;
-            });
-            renderOfflineSubmitRes();
-            const okN = results.filter((r) => r.status === "added" || r.status === "exists").length;
-            if (okN === results.length && !resubmit) {
-                toast(`已提交 ${okN} 条云下载任务`, "ok");
+            for (let b = 0; b < totalBatches; b++) {
+                const start = b * OFF_BATCH_SIZE;
+                const chunk = list.slice(start, start + OFF_BATCH_SIZE);
+                if (btn) {
+                    btn.textContent = totalBatches > 1
+                        ? `提交中 ${doneCount}/${list.length}（第 ${b + 1}/${totalBatches} 批）…`
+                        : "提交中…";
+                }
+                const results = await submitApi("offline/add", {
+                    cid: t.cid,
+                    path: t.path,
+                    urls: chunk.map((x) => x.url),
+                    resubmit: !!resubmit,
+                });
+                if (!results) {
+                    abortedReason = "前序批次提交异常，已停止后续批次";
+                    for (let j = start; j < list.length; j++) {
+                        if (!list[j].result || list[j].result.status === "failed") {
+                            list[j].result = { status: "failed", message: abortedReason };
+                        }
+                    }
+                    renderOfflineSubmitRes();
+                    break;
+                }
+                results.forEach((res) => {
+                    if (chunk[res.url_index]) chunk[res.url_index].result = res;
+                });
+                doneCount += chunk.length;
+                renderOfflineSubmitRes();
+
+                const fatal = results.find(isBatchFatalResult);
+                if (fatal && b + 1 < totalBatches) {
+                    abortedReason = `${fatal.message}，已停止剩余 ${list.length - doneCount} 条`;
+                    for (let j = start + chunk.length; j < list.length; j++) {
+                        list[j].result = { status: "failed", message: "命中风控/配额或空间限制，已暂停后续批次" };
+                    }
+                    renderOfflineSubmitRes();
+                    toast(abortedReason, "err");
+                    break;
+                }
+                if (b + 1 < totalBatches) {
+                    await new Promise((r) => setTimeout(r, 350));
+                }
+            }
+            const okN = list.filter((it) => it.result && (it.result.status === "added" || it.result.status === "exists")).length;
+            if (okN === list.length && !resubmit) {
+                toast(totalBatches > 1 ? `已分 ${totalBatches} 批提交完成，共 ${okN} 条云下载任务` : `已提交 ${okN} 条云下载任务`, "ok");
                 const ta = $("#offUrlInput");
                 if (ta) ta.value = "";
+            } else if (!abortedReason && doneCount > 0 && okN < list.length) {
+                toast(`提交完成：成功/已存在 ${okN} 条，其余 ${list.length - okN} 条请查看下方详情`, "warn");
             }
             loadOfflineTasks({ silent: true });
         } finally {
-            if (btn) btn.disabled = false;
+            S.off.submitting = false;
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = origLabel;
+            }
+            renderOfflineSubmitRes();
         }
     }
 
@@ -2293,6 +2371,12 @@
             const chip = ev.target.closest("button[data-lkrecent]");
             if (chip) {
                 selectTargetCid(chip.dataset.lkrecent);
+                return;
+            }
+            const rfa = ev.target.closest("button[data-offretry-failed]");
+            if (rfa) {
+                const failed = (S.off.submitItems || []).filter((it) => it.result && it.result.status === "failed");
+                if (failed.length) submitOfflineBatch(failed, false);
                 return;
             }
             const rb = ev.target.closest("button[data-offretry]");

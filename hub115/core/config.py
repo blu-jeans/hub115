@@ -289,18 +289,27 @@ def webhook_problem(wh: WebhookCfg) -> str:
 
 @dataclass(frozen=True, slots=True)
 class EmbyDeleteCfg:
-    """Emby 删片联动 115（默认关闭；还须在映射上单独打开）。token 按密钥对待。"""
+    """Emby 删片联动 115（默认关闭；scope='all' 时覆盖全部启用映射，'selected' 时仅覆盖已勾选映射）。token 按密钥对待。"""
 
     enabled: bool = False
     token: str = ""
+    scope: Literal["selected", "all"] = "selected"
     max_files_per_event: int = 100
     max_files_per_day: int = 300
 
 
 def emby_delete_from_raw(raw: dict[str, Any]) -> EmbyDeleteCfg:
+    raw_scope = raw.get("scope", "selected")
+    if raw_scope is None or raw_scope == "":
+        scope: Any = "selected"
+    elif isinstance(raw_scope, str):
+        scope = raw_scope.strip().lower()
+    else:
+        scope = raw_scope
     return EmbyDeleteCfg(
         enabled=raw.get("enabled", False),
         token=str(raw.get("token") or "").strip(),
+        scope=scope,  # type: ignore[arg-type]
         max_files_per_event=raw.get("max_files_per_event", 100),
         max_files_per_day=raw.get("max_files_per_day", 300),
     )
@@ -310,6 +319,8 @@ def emby_delete_problem(ed: EmbyDeleteCfg) -> str:
     """返回配置问题说明（不带任何取值）；空串表示可用或未配置。"""
     if not isinstance(ed.enabled, bool):
         return "emby_delete.enabled 须为 true 或 false"
+    if ed.scope not in ("selected", "all"):
+        return "emby_delete.scope 须为 selected 或 all"
     if (ed.enabled or ed.token) and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", ed.token):
         return "emby_delete.token 须为 16-128 位字母、数字、下划线或连字符"
     if any(type(n) is not int or n < 1 for n in (ed.max_files_per_event, ed.max_files_per_day)):
@@ -628,6 +639,10 @@ class HubConfig:
     webhook: WebhookCfg = WebhookCfg()
     emby_delete: EmbyDeleteCfg = EmbyDeleteCfg()
     telegram: TelegramCfg = TelegramCfg()
+
+    def emby_delete_allows(self, mapping: MappingCfg) -> bool:
+        """判断指定映射是否允许参与 Emby 删片联动（映射必须处于启用状态，且全局为 all 或映射自身勾选）。"""
+        return bool(mapping.enabled and (self.emby_delete.scope == "all" or mapping.emby_delete))
 
     def metadata_exts(self, mapping: MappingCfg) -> frozenset[str]:
         """某映射实际要同步的元数据扩展名；空集表示关闭。"""

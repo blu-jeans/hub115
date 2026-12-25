@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261224mdb1">
+    <link rel="stylesheet" href="/static/app.css?v=20261225xfer2">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -205,6 +205,7 @@
                     <button data-v="local">本地直通</button>
                 </div>
                 <div class="seg" id="mapGroupSeg" style="display:none"></div>
+                <button class="btn btn-ghost btn-xs" id="mapSelectAllBtn" type="button" style="display:none">全选本组</button>
                 <div class="right"><span class="hint" id="syncTotals"></span></div>
             </div>
             <div id="libWallWrap"></div>
@@ -213,6 +214,7 @@
                     <span>已选 <b id="batchCount">0</b> 个映射</span>
                     <button class="btn btn-primary btn-sm" id="batchRunBtn"><i data-ic="play"></i>同步所选</button>
                     <button class="btn btn-ghost btn-sm" id="batchPreviewBtn"><i data-ic="eye"></i>预览所选</button>
+                    <button class="btn btn-ghost btn-sm" id="batchEditBtn" type="button"><i data-ic="edit"></i>批量设置…</button>
                     <button class="btn btn-ghost btn-sm" id="batchClearBtn" style="margin-left:auto">取消</button>
                 </div>
                 <div class="map-grid" id="mapGrid"></div>
@@ -454,6 +456,12 @@
                         </div>
                         <div class="lk-pager dp-pager" id="dpPager">
                             <div class="lk-pager-btns" id="dpPages"></div>
+                            <select class="input lk-psize" id="dpPageSize" title="每页显示条数（支持自定义）">
+                                <option value="50">每页 50 条</option>
+                                <option value="100" selected>每页 100 条</option>
+                                <option value="200">每页 200 条</option>
+                                <option value="custom">自定义…</option>
+                            </select>
                             <span class="lk-pager-tot" id="dpTotalText">共 0 项</span>
                             <span class="drv-cache-tag lk-pager-tag" id="dpCacheTag"></span>
                         </div>
@@ -900,6 +908,7 @@
                 <button data-v="sync">同步</button>
                 <button data-v="web">面板</button>
                 <button data-v="error">异常</button>
+                <button data-v="emby_delete">删片联动<span class="badge b-amber" id="logEdHeldBadge" style="display:none;margin-left:4px;padding:0 5px;font-size:10.5px">0</span></button>
             </div>
             <input class="input" id="logSearch" placeholder="搜索关键字…" style="width:220px;height:34px;font-size:12.5px;padding:6px 11px">
             <div class="right">
@@ -908,8 +917,32 @@
                 <button class="btn btn-soft-danger btn-sm" id="logClearBtn"><i data-ic="trash"></i>清空</button>
             </div>
         </div>
-        <div class="card" style="padding:8px 12px">
+        <div class="card" id="logCard" style="padding:8px 12px">
             <div class="log-list" id="logList"></div>
+        </div>
+        <div class="card" id="logEdPane" style="display:none;padding:12px 14px">
+            <div class="ed-log-bar">
+                <div class="seg" id="edLogStateSeg">
+                    <button type="button" class="on" data-edst="all">全部</button>
+                    <button type="button" data-edst="held">待确认</button>
+                    <button type="button" data-edst="done">已移入回收站</button>
+                    <button type="button" data-edst="skipped">未删除</button>
+                    <button type="button" data-edst="dismissed">已忽略</button>
+                </div>
+                <span class="hint" id="edLogSummary" style="margin-left:auto"></span>
+                <button class="btn btn-ghost btn-xs" type="button" id="edLogDismissAll" style="display:none">全部忽略</button>
+            </div>
+            <div class="log-list" id="edLogList" style="max-height:none"></div>
+            <div class="drv-pager ed-log-pager" id="edLogPager">
+                <div class="drv-pages" id="edLogPages"></div>
+                <select class="input drv-ps-sel" id="edLogPageSize" title="每页显示条数">
+                    <option value="20" selected>每页 20 条</option>
+                    <option value="50">每页 50 条</option>
+                    <option value="100">每页 100 条</option>
+                    <option value="custom">自定义…</option>
+                </select>
+                <span class="drv-total" id="edLogTotal">共 0 条</span>
+            </div>
         </div>
     </section>
 
@@ -1106,14 +1139,14 @@
             </div>
 
             <!-- 卡片 4.5b：Emby 删片联动 -->
-            <div class="card" data-stab-pane="sync">
+            <div class="card" id="edSettingsCard" data-stab-pane="sync">
                 <div class="card-h">
-                    <h3><span class="h-ic amber"><i data-ic="trash"></i></span>Emby 删片联动 115</h3>
+                    <h3><span class="h-ic amber"><i data-ic="trash"></i></span>Emby 删片联动 115<span id="edStatusBadge" style="margin-left:8px"></span></h3>
                     <div class="right">
                         <label class="check"><input type="checkbox" data-k="emby_delete.enabled">在 Emby 删片时，把对应 115 文件移入回收站</label>
                     </div>
                 </div>
-                <div class="hint" style="margin-bottom:10px">还需在映射编辑里勾选「Emby 删片联动」。自动删除依赖神医助手或 MediaInfoKeeper 的 <code>deep.delete</code> 事件；Emby 原生的媒体删除事件只会列为待确认。</div>
+                <div class="hint" style="margin-bottom:10px">自动删除依赖神医助手或 MediaInfoKeeper 的 <code>deep.delete</code> 事件；Emby 原生的媒体删除事件只会列为待确认。</div>
                 <div class="set-grid">
                     <div class="field full"><label>接收令牌（16 位以上）</label>
                         <div class="input-group"><input class="input mono" type="password" data-k="emby_delete.token" autocomplete="new-password"><button class="btn btn-ghost btn-sm" type="button" id="edGenBtn">生成</button></div>
@@ -1124,13 +1157,36 @@
                     <div class="field"><label>单次删除文件上限（超出待确认）</label><input class="input" type="number" min="1" data-k="emby_delete.max_files_per_event"></div>
                     <div class="field"><label>24 小时累计文件上限（超出待确认）</label><input class="input" type="number" min="1" data-k="emby_delete.max_files_per_day"></div>
                 </div>
-                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存删片联动设置</button></div>
-                <div style="display:flex;gap:8px;align-items:center;margin-top:14px">
-                    <span class="hint" id="edSummary" style="flex:1"></span>
-                    <button class="btn btn-ghost btn-sm" type="button" id="edDismissAll" style="display:none">全部忽略</button>
-                    <button class="btn btn-ghost btn-sm" type="button" id="edRefreshBtn">刷新</button>
+                <div class="ed-scope-box" id="edScopeBox">
+                    <div class="ed-scope-head">
+                        <span class="ed-scope-lbl">联动映射范围</span>
+                        <div class="seg" id="edScopeSeg">
+                            <button type="button" data-edscope="all">全部已启用映射</button>
+                            <button type="button" class="on" data-edscope="selected">仅指定映射</button>
+                        </div>
+                    </div>
+                    <div class="ed-scope-all" id="edScopeAllHint" style="display:none"></div>
+                    <div class="ed-map-picker" id="edMapPicker">
+                        <div class="ed-map-tools">
+                            <span class="hint">已选 <b id="edMapCount">0 / 0</b> 个映射（保存本卡片时一并生效）</span>
+                            <div class="ed-map-btns">
+                                <button class="btn btn-ghost btn-xs" type="button" id="edMapAllBtn">全选</button>
+                                <button class="btn btn-ghost btn-xs" type="button" id="edMapEnBtn">仅已启用</button>
+                                <button class="btn btn-ghost btn-xs" type="button" id="edMapInvBtn">反选</button>
+                                <button class="btn btn-ghost btn-xs" type="button" id="edMapNoneBtn">清空</button>
+                            </div>
+                        </div>
+                        <div class="ed-map-grid" id="edMapGrid"></div>
+                    </div>
                 </div>
-                <div id="edList" style="max-height:360px;overflow:auto;margin-top:6px"></div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" id="edSaveBtn" data-saveset>保存删片联动设置</button></div>
+                <div class="ed-foot-bar">
+                    <span class="hint" id="edSummary" style="flex:1"></span>
+                    <button class="btn btn-ghost btn-xs" type="button" id="edDismissAll" style="display:none">全部忽略</button>
+                    <button class="btn btn-ghost btn-xs" type="button" id="edGotoLogsBtn">查看删片日志 →</button>
+                    <button class="btn btn-ghost btn-xs" type="button" id="edRefreshBtn">刷新</button>
+                </div>
+                <div id="edPendingBox" style="display:none;max-height:260px;overflow:auto;margin-top:8px"></div>
             </div>
 
             <!-- 卡片 4.55：Telegram 通知 -->
@@ -1477,13 +1533,74 @@
                 <div class="field"><label>接管旧 STRM</label><select class="input" id="mfAdopt"><option value="">继承全局</option><option value="true">接管升级 SHA-1</option><option value="false">仅补缺</option></select></div>
                 <label class="check"><input type="checkbox" id="mfMetaUp">元数据回传 115（需先开启系统设置里的总开关）</label>
                 <label class="check"><input type="checkbox" id="mfEnabled" checked>启用此映射</label>
-                <label class="check" style="grid-column:1/-1"><input type="checkbox" id="mfEmbyDelete">Emby 删片联动（把 115 源文件移入回收站，需先在系统设置开启）</label>
+                <label class="check" style="grid-column:1/-1"><input type="checkbox" id="mfEmbyDelete">Emby 删片联动（把 115 源文件移入回收站，需先在系统设置开启）<span class="hint" id="mfEmbyDeleteHint" style="margin-left:6px"></span></label>
             </div>
         </div>
         <div class="modal-f">
             <button class="btn btn-soft-danger" id="mfDeleteBtn" style="margin-right:auto;display:none"><i data-ic="trash"></i>删除</button>
             <button class="btn btn-ghost" data-close>取消</button>
             <button class="btn btn-primary" id="mfSaveBtn"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 映射批量设置弹窗 ================= -->
+<div class="modal" id="batchMapModal">
+    <div class="modal-box" style="max-width:520px">
+        <div class="modal-h"><h3 id="batchMapTitle">批量设置映射</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="hint" style="margin-bottom:12px">保持「不修改」的选项将维持各映射原值不变，仅修改下方已选定的配置项。</div>
+            <div class="set-grid">
+                <div class="field"><label>Emby 删片联动</label>
+                    <select class="input" id="bmEmbyDelete">
+                        <option value="">不修改</option>
+                        <option value="true">开启（移入 115 回收站）</option>
+                        <option value="false">关闭</option>
+                    </select>
+                </div>
+                <div class="field"><label>启用状态</label>
+                    <select class="input" id="bmEnabled">
+                        <option value="">不修改</option>
+                        <option value="true">启用映射</option>
+                        <option value="false">停用映射</option>
+                    </select>
+                </div>
+                <div class="field"><label>元数据回传 115</label>
+                    <select class="input" id="bmMetaUp">
+                        <option value="">不修改</option>
+                        <option value="true">开启</option>
+                        <option value="false">关闭</option>
+                    </select>
+                </div>
+                <div class="field"><label>字幕同步</label>
+                    <select class="input" id="bmSubs">
+                        <option value="">不修改</option>
+                        <option value="inherit">继承全局</option>
+                        <option value="true">开启</option>
+                        <option value="false">关闭</option>
+                    </select>
+                </div>
+                <div class="field"><label>元数据同步（.nfo / 图片）</label>
+                    <select class="input" id="bmMeta">
+                        <option value="">不修改</option>
+                        <option value="inherit">继承全局</option>
+                        <option value="true">开启</option>
+                        <option value="false">关闭</option>
+                    </select>
+                </div>
+                <div class="field"><label>接管旧 STRM</label>
+                    <select class="input" id="bmAdopt">
+                        <option value="">不修改</option>
+                        <option value="inherit">继承全局</option>
+                        <option value="true">接管升级 SHA-1</option>
+                        <option value="false">仅补缺</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="batchMapSaveBtn" type="button"><i data-ic="check"></i>应用到所选映射</button>
         </div>
     </div>
 </div>
@@ -1817,15 +1934,34 @@
     </div>
 </div>
 
-<!-- ================= 云盘：移动到目录选择器弹窗 ================= -->
+<!-- ================= 云盘：跨存储移动 / 复制目录选择器弹窗 ================= -->
 <div class="modal" id="drvMoveModal">
-    <div class="modal-box" style="max-width:600px">
+    <div class="modal-box" style="max-width:660px">
         <div class="modal-h"><h3 id="drvMoveTitle">移动到…</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
-        <div class="modal-b" style="padding-top:14px">
+        <div class="modal-b" style="padding-top:12px">
+            <div class="drv-mv-tbar">
+                <span class="drv-mv-tlbl">目标存储</span>
+                <div class="drv-mv-targets" id="drvMoveTargets"></div>
+            </div>
             <div class="drv-mv-quick" id="drvMoveQuick"></div>
             <nav class="drv-crumb drv-mv-crumb" id="drvMoveCrumb"></nav>
             <div class="drv-mv-list" id="drvMoveList"></div>
             <div class="drv-mv-pager" id="drvMovePager" style="display:none"></div>
+            <div class="drv-mv-xopts" id="drvMoveXferOpts" style="display:none">
+                <label class="drv-mv-xopt"><span>同名处理</span>
+                    <select class="input" id="drvMvConflict">
+                        <option value="skip" selected>跳过同名（推荐）</option>
+                        <option value="replace">覆盖同名</option>
+                        <option value="rename">自动重命名</option>
+                    </select>
+                </label>
+                <label class="drv-mv-xopt" id="drvMvTransModeWrap"><span>传输方式</span>
+                    <select class="input" id="drvMvTransMode">
+                        <option value="rapid_then_upload" selected>秒传优先 + 实体上传兜底</option>
+                        <option value="rapid_only">仅 4.0 秒传</option>
+                    </select>
+                </label>
+            </div>
             <div class="drv-mv-hint" id="drvMoveHint"></div>
         </div>
         <div class="modal-f">
@@ -1894,7 +2030,8 @@
                 <div><span>展开 / 收起文件夹</span><kbd>→ / ←</kbd></div>
                 <div><span>切换平面显示</span><kbd>Alt+F</kbd></div>
                 <div><span>全选当前页</span><kbd>Ctrl+A</kbd></div>
-                <div><span>多选 / 范围选</span><kbd>Ctrl/Shift+单击</kbd></div>
+                <div><span>多选 / 范围连选</span><kbd>Ctrl / Shift+单击或勾选</kbd></div>
+                <div><span>键盘范围连选</span><kbd>Shift+↑ / ↓</kbd></div>
                 <div><span>新标签页打开文件夹</span><kbd>中键 / Ctrl+单击</kbd></div>
                 <div><span>查看详情属性</span><kbd>I</kbd></div>
                 <div><span>媒体信息 (MediaInfo)</span><kbd>M</kbd></div>
@@ -1909,7 +2046,7 @@
                 <div><span>切换活动源栏</span><kbd>Tab</kbd></div>
                 <div><span>互换两栏位置</span><kbd>Alt+S</kbd></div>
                 <div><span>双栏导航锁 / 差异高亮</span><kbd>Alt+L / Alt+X</kbd></div>
-                <div><span>复制 / 移动到对侧目录</span><kbd>Alt+C / Alt+M</kbd></div>
+                <div><span>复制 / 移动（双栏直传对侧）</span><kbd>Alt+C / Alt+M 或 F5 / F6</kbd></div>
                 <div><span>取消选择 / 关闭菜单</span><kbd>Esc</kbd></div>
             </div>
         </div>
@@ -3132,7 +3269,7 @@
             <button class="icon-btn x" type="button" data-close="offAddModal" title="关闭"><i data-ic="x"></i></button>
         </div>
         <div class="modal-b">
-            <textarea class="input lk-url-area mono" id="offUrlInput" rows="6" placeholder="输入下载链接，多个链接换行分隔（支持 magnet / ed2k / http / https）"></textarea>
+            <textarea class="input lk-url-area mono" id="offUrlInput" rows="6" placeholder="输入下载链接，多个链接换行分隔（支持 magnet / ed2k / http / https，最多 500 行，超过 50 条自动分批提交）"></textarea>
             <div class="lk-save-bar">
                 <span class="lk-save-lbl">保存到</span>
                 <button class="lk-dir-btn" id="offPickDirBtn" type="button" title="点击选择 115 保存目录">
@@ -3413,7 +3550,7 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261224ver1"></script>
+<script src="/static/app.js?v=20261225ed1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261224ver1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
@@ -3421,11 +3558,11 @@
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261223dp10"></script>
-<script src="/static/links.js?v=20261223dp10"></script>
-<script src="/static/drive.js?v=20261224srch1"></script>
-<script src="/static/dual.js?v=20261224srch1"></script>
+<script src="/static/links.js?v=20261225lk1"></script>
+<script src="/static/drive.js?v=20261225dp15"></script>
+<script src="/static/dual.js?v=20261225dp15"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
-<script src="/static/tasks.js?v=20261224ver1"></script>
-<script src="/static/embydelete.js?v=20261222ed1"></script>
+<script src="/static/tasks.js?v=20261225tk3"></script>
+<script src="/static/embydelete.js?v=20261225ed1"></script>
 </body>
 </html>

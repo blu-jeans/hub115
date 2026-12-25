@@ -4,6 +4,40 @@
 
 ---
 
+## [v0.12.4] - 2026-12-25
+
+### 核心亮点：115 双长连接满速下载与全库 Linux TCP 窗口调优（提速 13×）、全存储互通复制/移动/下载与 Directory Opus 双栏一键直传、Emby 删片全局范围与日志独立分页、离线 500 行自动分批提交、OSS 409 恢复（PR #50）与 Life 瞬时抖动防误报（PR #51）
+
+### 新增与优化 (Added & Improved)
+
+- **115 高速双长连接直写引擎与全库 Linux TCP 动态窗口修复（`hub115/backup/{p115_stream,transfer_engine}.py`、`api115/oss.py`、`clouds/gdrive/upload.py`）**：
+  - 移除 `p115_stream.py`、`api115/oss.py` 与 `clouds/gdrive/upload.py` 中 3 处 `setsockopt(SO_RCVBUF / SO_SNDBUF, 4MB)` 调用，彻底解除 Linux 默认 `rmem_max/wmem_max=208KB` 锁死内核动态窗口（单流被限死在 ~3.5 MB/s）的瓶颈，115 下载、OSS 分片上传与 Google Drive 上传全面恢复内核 `tcp_rmem/tcp_wmem` 动态窗口自动调优。
+  - `115 → 本机 / 本地存储` 对 `>= 8 MiB` 文件采用双持久长连接并行直写（整文件仅 2 次 HTTP GET，消除短分段重建 TLS 触发 403；统一 Chrome UA 并按小写去重；第 2 路遇 403 自动零浪费回退单流；页缓存内补算 SHA-1 完整校验），单文件实测满速 50+ MB/s 追平官方客户端。
+- **云盘全存储互通复制 / 移动 / 下载与 Directory Opus 风格双栏一键直传（`hub115/web/server.py`、`backup/transfer_engine.py`、`web/static/{drive,dual}.js`、`index.html`、`app.css`）**：
+  - 新增 `POST /api/drive/transfer` 与 `UniversalTransferEngine` 多选文件/文件夹混合精准扫描（单文件 0 额外列举、复制模式对本地挂载与 GD 目标仅按需列举涉及子目录、跨存储移动全量确认传输一致后才将源 115 移入回收站或清理源挂载，严禁只读源与 Emby 映射根目录跨盘移出）。
+  - 「移动 / 复制」弹窗顶部新增目标存储切换条（`115 主账号`、`115 副号`、`Google Drive`、可写本地/SMB/SFTP 挂载全互通），「下载」在多选或选文件夹时自动变为「下载到本地」并一键定位本地存储。
+  - **双栏一键直传与交互打磨**：双栏同存储点「移动 / 复制」直接以对侧目录为目标 **0 弹窗秒执行**并自动静默刷新对侧栏；不同存储点「复制」0 弹窗直接创建后台下载/秒传/上传任务，点「移动」简洁二次确认后执行；补齐副栏「每页显示条数」选择器并改为**按标签页独立持久化**；关闭双栏某侧最后一个标签页自动平滑退出双栏回到单栏。
+  - **高效多选与快捷键**：修复按住 `Shift` 直接勾选复选框无法触发区间连选的问题（同步支持 `Shift+↑/↓` 键盘连选与双栏副栏转发）；新增全局与双栏通用的复制/移动快捷键 **`Alt+C / F5`**（复制）与 **`Alt+M / F6`**（移动，独立窗口模式兼容 `Ctrl+1/2`）。
+- **Emby 删片联动全局范围开关、映射批量设置与系统日志独立分页分栏（`hub115/core/config.py`、`drive/embydelete.py`、`web/{config_store,server}.py`、`web/static/{embydelete,app}.js`、`index.html`、`app.css`）**：
+  - 全局「Emby 删片联动 115」卡片新增 **`全部已启用映射`**（覆盖全部启用及后续新建映射，无需逐个媒体库配置）与 **`仅指定映射`**（卡片内一屏 `全选 / 仅已启用 / 反选 / 清空` 批量勾选）；卡片已启用且未改动时按钮静默显示柔和绿 `✓ 已启用`，改动配置后再点亮保存按钮。
+  - 历史删片记录迁入 **「系统日志 → 删片联动」** 独立分栏，接入统一分页条（`20/50/100` + `1～200` 自定义 + `GO` 跳页）、状态筛选、关键字搜索与待确认处理；设置页仅保留状态摘要、一键跳转与待确认快捷区。
+  - 「STRM 同步 → 全部目录」新增 `POST /api/mappings/batch`、`全选本组` 与「批量设置…」弹窗，支持一次批量调整多个映射的 `Emby 删片联动`、启用状态、元数据回传、字幕/元数据同步与接管旧 STRM。
+- **云下载链接识别上限升至 500 行 + 每批 50 条自动分批提交（`hub115/web/links_api.py`、`web/static/links.js`、`index.html`）**：
+  - 文本识别上限 `MAX_LINES` 提升至 `500`，前端自动按每批 `50` 条顺序分批提交并实时展示批次进度与结果汇总，命中风控/配额/空间限制即停后续批次，支持一键「重试全部失败」，彻底消除此前 200 行识别与 50 条提交的上限冲突。
+- **任务中心全视图快捷控制与精准传输标签（`hub115/web/static/tasks.js`）**：
+  - 「源端读取/下载」「目标写入/上传」「待上传/配额延后」「已完成/异常」四个视图行内直接补齐 `暂停 / 继续 / 终止 / 重试` 按钮；按目标存储类型精准展示「下载到本地 / 本地复制 / 流式上传 / 跨盘直传 / 跨盘移动 / 秒传+上传兜底」及对应完成计数。
+
+### 修复 (Fixed)
+
+- **阿里云 OSS 顺序分片重发遇 `409 PartAlreadyExist` 自动对账恢复（PR #50，`api115/oss.py`、`hub115/backup/{rules,transfer_engine}.py`、`rapid/transfer.py`）**：
+  - 分片已落盘但响应丢失触发重发被 409 拒绝时，自动调用 `ListParts` 严格核对分片号、大小与 MD5，全部一致即续传，不一致则报错并放弃会话；修复 `_transfer_to_115` 中 `except OssError` 排在 `RuntimeError` 后从未生效的缺陷及分片异常时读取线程阻塞问题，提交结果不明记为 `uncertain` 并在规则摘要透出 `n_uncertain`。
+- **Life 增量同步偶发单次网络抖动不再误触告警刷屏（PR #51，`hub115/web/health.py`、`README.md`）**：
+  - 仅对非认证失败的瞬时 `backoff` 或含 `COOKIE_UNCONFIRMED` 的 `error` 要求连续失败 `fail_streak >= 3` 才在 `/health` 报 `error`，未满 3 次继续走 `held / stale / cookie` 检查，避免单次代理/网络超时穿透去抖窗口造成 Webhook/Telegram 成对刷屏；认证失效、母 Cookie 续登失败、本地应用错误与熔断暂停等保持首次即报。
+
+> **测试覆盖**：PR `#50` 与 `#51` 新增 `tests/fake_oss.py`、`tests/test_oss_part_exists.py` 及健康状态回归用例（Linux CI 全量 654 项测试全绿通过），零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.12.3] - 2026-12-24
 
 ### 核心亮点：谷歌盘 → 115 风控即停冷却（PR #48）、本机 → 115 按需列举与大目录原生目录树导出（PR #49）、云盘搜索框无结果自动搜索 + 子树 0-API 秒搜、离线元数据源模式卡状态优化

@@ -370,6 +370,66 @@
         return { text: `${isActive ? "已运行" : "耗时"} ${txt}`, tip };
     }
 
+    function jobKinds(j) {
+        const opts = (j && j.options) || {};
+        const sk = String((j && j.src_kind) || (opts.src_endpoint && opts.src_endpoint.kind) || "gdrive").toLowerCase();
+        const dk = String((j && j.dst_kind) || (opts.dst_endpoint && opts.dst_endpoint.kind) || "115").toLowerCase();
+        const isDstLocal = dk === "local" || dk === "smb" || dk === "sftp";
+        const isSrcLocal = sk === "local" || sk === "smb" || sk === "sftp";
+        return { sk, dk, isDstLocal, isSrcLocal };
+    }
+
+    function jobTransferBadgesHtml(j) {
+        const opts = (j && j.options) || {};
+        const { dk, isDstLocal, isSrcLocal } = jobKinds(j);
+        let modeBadge;
+        if (dk === "115") {
+            modeBadge = opts.transfer_mode === "rapid_then_upload"
+                ? `<span class="badge b-blue">秒传+上传兜底</span>`
+                : `<span class="badge b-gray">仅纯秒传</span>`;
+        } else if (isDstLocal) {
+            if (isSrcLocal) modeBadge = `<span class="badge b-blue">本地复制</span>`;
+            else if (dk === "local") modeBadge = `<span class="badge b-cyan">下载到本地</span>`;
+            else modeBadge = `<span class="badge b-cyan">下载到 ${esc(dk.toUpperCase())}</span>`;
+        } else {
+            modeBadge = isSrcLocal
+                ? `<span class="badge b-blue">流式上传</span>`
+                : `<span class="badge b-blue">跨盘直传</span>`;
+        }
+        const syncBadge = opts.move_delete_source
+            ? `<span class="badge b-amber">跨盘移动</span>`
+            : (opts.sync_mode === "sync"
+                ? `<span class="badge b-cyan">镜像 sync</span>`
+                : `<span class="badge b-gray">增量 copy</span>`);
+        return modeBadge + syncBadge;
+    }
+
+    function jobStatsHtml(j) {
+        const { dk, isDstLocal, isSrcLocal } = jobKinds(j);
+        const nUp = Number(j.n_uploaded || 0);
+        const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+        const nUploading = Number(j.n_uploading || 0);
+        const nNeedUp = Number(j.n_need_upload || 0);
+        const nQdef = Number(j.n_quota_deferred || 0);
+        const nUncertain = Number(j.n_uncertain || 0);
+        const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
+        const doneVerb = isDstLocal ? (isSrcLocal ? "复制完成" : "下载完成") : (dk === "115" ? "实体上传完成" : "上传完成");
+        const actVerb = isDstLocal ? (isSrcLocal ? "复制中" : "下载中") : "正在上传";
+        const waitVerb = isDstLocal ? (isSrcLocal ? "待复制" : "待下载") : "待上传";
+        return (dk === "115" ? `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>` : "")
+            + (nUp ? `<span class="st-up">${doneVerb} <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
+            + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
+            + (nUploading ? `<span class="st-up">${actVerb} <b>${fmtNum(nUploading)}</b></span>` : "")
+            + (nNeedUp ? `<span style="color:var(--primary-2)">${waitVerb} <b>${fmtNum(nNeedUp)}</b></span>` : "")
+            + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
+            + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
+            + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
+            + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
+            + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
+            + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
+            + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+    }
+
     function jobStateBadge(j) {
         let sm = JOB_STATE_META[j.state] || { lbl: j.state, cls: "b-gray" };
         if (j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0) {
@@ -505,27 +565,9 @@
                 }
             }
 
-            const nUp = Number(j.n_uploaded || 0);
-            const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
-            const nUploading = Number(j.n_uploading || 0);
-            const nNeedUp = Number(j.n_need_upload || 0);
-            const nQdef = Number(j.n_quota_deferred || 0);
-            const nUncertain = Number(j.n_uncertain || 0);
-            const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
             const statEl = $(`[data-tkjstat="${j.id}"]`);
             if (statEl) {
-                statEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
-                    + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
-                    + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
-                    + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
-                    + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
-                    + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
-                    + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
-                    + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
-                    + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
-                    + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
-                    + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
-                    + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+                statEl.innerHTML = jobStatsHtml(j);
             }
 
             const syncEl = $(`[data-tkjsync="${j.id}"]`);
@@ -868,14 +910,15 @@
             const isDl = T.tab === "download";
             box.innerHTML = `${capTip}<div class="tk-empty">
                 <div class="tk-empty-ic">${ic(isDl ? "download" : "upload")}</div>
-                <div class="tk-empty-t">${isDl ? "无活跃 Google Drive 下载流" : "无活跃 115 实体上传任务"}</div>
-                <div class="tk-empty-s">${isDl ? "当备份任务触发非秒传文件实体兜底时，Google Drive 实时拉流进度与速率会显示在此处。" : "秒传命中的文件会瞬间完成不占带宽；未命中走分片直传的文件会实时显示在此处。"}</div>
+                <div class="tk-empty-t">${isDl ? "无活跃源端读取 / 下载流" : "无活跃目标写入 / 上传任务"}</div>
+                <div class="tk-empty-s">${isDl ? "当跨存储下载、复制或非秒传实体传输进行时，实时读取进度与速率会显示在此处。" : "秒传命中的文件会瞬间完成不占带宽；流式写入本地存储或分片上传的文件会实时显示在此处。"}</div>
             </div>`;
             const gb = $("#tkGoLimitsBtn");
             if (gb) gb.onclick = () => go("backup");
             return;
         }
 
+        const jobById = new Map((ov.jobs || []).map((j) => [Number(j.id), j]));
         const rows = list.map((t) => {
             const sz = Math.max(1, Number(t.size || 0));
             const upB = Math.min(sz, Math.max(0, Number(t.up_bytes ?? t.bytes_done ?? 0)));
@@ -887,6 +930,21 @@
             const ph = PHASE_ZH[t.phase] || "传输中";
             const partsStr = t.total_parts ? `${t.done_parts || 0}/${t.total_parts} 片` : "";
             const fullPath = (t.rel_dir ? t.rel_dir + "/" : "") + (t.name || "");
+            const jObj = jobById.get(Number(t.job_id));
+            const jSt = jObj ? jObj.state : "running";
+            const isCancelling = jSt === "cancelling";
+            const isPaused = jSt === "paused";
+            const actBtns = [];
+            if (isPaused) {
+                actBtns.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${t.job_id}">继续</button>`);
+                actBtns.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${t.job_id}">终止</button>`);
+            } else if (!isCancelling) {
+                actBtns.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="pause" data-jid="${t.job_id}">暂停</button>`);
+                actBtns.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${t.job_id}">终止</button>`);
+            } else {
+                actBtns.push(`<span class="badge b-amber">终止中…</span>`);
+            }
+            actBtns.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkopenjob="${t.job_id}">明细</button>`);
             return `<tr>
                 <td class="tk-col-file">
                     <div class="tk-fn" title="${esc(fullPath)}">${esc(t.name || "-")}</div>
@@ -897,7 +955,7 @@
                     </div>
                 </td>
                 <td class="tk-col-prog">
-                    <div class="tk-dual-bar" title="浅蓝底条：GD 已下载缓冲 (${dlPct.toFixed(1)}%) · 亮条：115 已上传 (${upPct.toFixed(1)}%)">
+                    <div class="tk-dual-bar" title="浅蓝底条：源端读取 (${dlPct.toFixed(1)}%) · 亮条：目标写入 (${upPct.toFixed(1)}%)">
                         <i class="b-dl" style="width:${dlPct.toFixed(1)}%"></i>
                         <i class="b-up" style="width:${upPct.toFixed(1)}%"></i>
                     </div>
@@ -916,7 +974,7 @@
                     <span class="badge ${t.phase === "verifying" ? "b-cyan" : "b-green"}">${esc(t.phase === "verifying" ? "校验断点…" : (t.phase === "completing" ? "合并中…" : fmtEta(t.eta_sec)))}</span>
                 </td>
                 <td class="nowrap">
-                    <button class="btn btn-ghost btn-xs" type="button" data-tkopenjob="${t.job_id}">任务明细</button>
+                    <div style="display:inline-flex;gap:5px;align-items:center">${actBtns.join("")}</div>
                 </td>
             </tr>`;
         }).join("");
@@ -926,7 +984,7 @@
                 <thead>
                     <tr>
                         <th>文件与路径</th>
-                        <th>双轨进度与实时速率（浅蓝 GD 下载 · 亮条 115 上传）</th>
+                        <th>双轨进度与实时速率（浅蓝源端读取 · 亮条目标写入）</th>
                         <th class="num">大小</th>
                         <th>来源与目标</th>
                         <th>预计剩余</th>
@@ -1025,8 +1083,7 @@
                     <b>${esc(j.drive_name || "Google Drive")}</b>
                     <span class="hint">→</span>
                     <span class="rp-dst" title="${esc(j.dst_path || j.dst_cid)}">${esc(j.dst_path || j.dst_cid)}</span>
-                    ${isUploadMode ? `<span class="badge b-blue">秒传+实体兜底</span>` : `<span class="badge b-gray">仅纯秒传</span>`}
-                    ${isSync ? `<span class="badge b-cyan">镜像 sync</span>` : `<span class="badge b-gray">增量 copy</span>`}
+                    ${jobTransferBadgesHtml(j)}
                     <span class="hint" style="font-size:11.5px">${opts.concurrency || 4} 线程 · 同名${esc(confLbl)}</span>
                     ${maps.length ? `<span class="badge b-green">Emby: ${esc(maps.join(","))}</span>` : ""}
                 </div>
@@ -1038,20 +1095,7 @@
                 </div>
             </div>
             ${segBar}
-            <div class="rp-stats" data-tkjstat="${j.id}">
-                <span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>
-                ${nUploaded ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
-                ${j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : ""}
-                ${nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : ""}
-                ${nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : ""}
-                ${nQuotaDef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQuotaDef)}</b></span>` : ""}
-                ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
-                ${j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : ""}
-                ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
-                ${nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : ""}
-                ${j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : ""}
-                <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
-            </div>
+            <div class="rp-stats" data-tkjstat="${j.id}">${jobStatsHtml(j)}</div>
             ${syncBarHtml}
             <div class="rp-err" data-tkjerr="${j.id}"${j.error ? "" : ' style="display:none"'}>${esc(j.error || "")}</div>
             <div class="rp-acts" data-tkjacts="${j.id}" data-actsig="${esc(aObj.sig)}">${aObj.html}</div>
@@ -1209,10 +1253,11 @@
             return;
         }
 
+        const jobById = new Map(((T.overview && T.overview.jobs) || []).map((j) => [Number(j.id), j]));
         const rows = items.map((it) => {
             const [lbl, cls] = ITEM_STATE_META[it.state] || [it.state, "b-gray"];
             const viaTag = it.state === "ok"
-                ? (it.via === "upload" ? `<span class="badge b-blue">实体上传</span>` : `<span class="badge b-green">秒传</span>`)
+                ? (it.via === "upload" ? `<span class="badge b-blue">实体传输</span>` : `<span class="badge b-green">秒传</span>`)
                 : (it.state === "uploading" ? `<span class="badge b-blue">实传中</span>` : `<span class="hint">-</span>`);
             const lv = transfersMap.get(Number(it.id));
             let detailLine = it.reason || "";
@@ -1228,6 +1273,22 @@
                 detailLine = esc((it.reason || "") + defTxt);
             }
             const fullP = (it.rel_dir ? it.rel_dir + "/" : "") + it.name;
+            const jObj = jobById.get(Number(it.job_id));
+            const jSt = jObj ? jObj.state : "";
+            const isAct = ACTIVE_JOB_STATES.has(jSt);
+            const rowActs = [];
+            if (isAct && jSt !== "cancelling") {
+                rowActs.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="pause" data-jid="${it.job_id}">暂停</button>`);
+                rowActs.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${it.job_id}">终止</button>`);
+            } else if (jSt === "paused") {
+                rowActs.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${it.job_id}">继续</button>`);
+                rowActs.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${it.job_id}">终止</button>`);
+            } else if (!isAct && (it.state === "failed" || it.state === "uncertain")) {
+                rowActs.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="retry_failed" data-jid="${it.job_id}">重试失败</button>`);
+            } else if (!isAct && it.state === "miss") {
+                rowActs.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${it.job_id}">重试未命中</button>`);
+            }
+            rowActs.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkopenjob="${it.job_id}">明细</button>`);
             return `<tr class="${it.state === "uploading" ? "tk-row-live" : ""}">
                 <td class="tk-col-file">
                     <div class="tk-fn" title="${esc(fullP)}">${esc(it.name)}</div>
@@ -1244,6 +1305,7 @@
                     ${detailLine ? `<div class="tk-sub mono" style="margin-top:3px">${detailLine}</div>` : ""}
                 </td>
                 <td class="mono hint nowrap">${fmtShortTs(it.updated_at)}</td>
+                <td class="nowrap"><div style="display:inline-flex;gap:5px;align-items:center">${rowActs.join("")}</div></td>
             </tr>`;
         }).join("");
 
@@ -1257,6 +1319,7 @@
                         <th>方式</th>
                         <th>状态与说明</th>
                         <th>更新时间</th>
+                        <th>操作</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>

@@ -233,6 +233,8 @@ class UniversalTransferEngine:
         self._dir_mode: str = "contents"
         self._conflict: str = "replace"
         self._clean_empty: bool = True
+        self._selected_items: list[dict[str, Any]] = []
+        self._move_delete_source: bool = False
         self._filter: BackupFileFilter = BackupFileFilter()
 
         self._api115: Optional[P115ApiClient] = None
@@ -348,6 +350,51 @@ class UniversalTransferEngine:
             (self._halt_reason, self._halt_reason, self._job_id),
         )
         return "paused"
+
+    def _cleanup_moved_sources(self, conn: sqlite3.Connection) -> None:
+        """跨存储移动全部确认成功后安全清理源文件（115 移入回收站，挂载存储直接删除）；任一文件未确认同内容则保留源。"""
+        if self._scan_incomplete:
+            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动保留源文件：源扫描不完整 ({self._scan_incomplete})")
+            return
+        with self._db_lock:
+            rows = conn.execute(
+                "SELECT state, reason FROM rapid_job_items WHERE job_id = ?", (self._job_id,)
+            ).fetchall()
+        if not rows:
+            return
+        for r in rows:
+            st = str(r["state"] or "")
+            rs = str(r["reason"] or "")
+            if st == "ok":
+                continue
+            if st == "exists" and "同名同内容" in rs:
+                continue
+            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动保留源文件：存在未确认完整传输的条目 (state={st})")
+            return
+        sk = self._src_ep["kind"]
+        try:
+            if sk == "115":
+                src_api = self._api115_src or self._api115
+                if src_api is None:
+                    return
+                fids = [
+                    str(x.get("fid") or x.get("id") or "").strip()
+                    for x in self._selected_items
+                    if str(x.get("fid") or x.get("id") or "").strip().isdigit()
+                ]
+                if fids:
+                    res_d = src_api.batch_delete(fids)
+                    self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动完成，已将 {len(res_d.get('done') or fids)} 项源 115 条目移入回收站")
+            elif _is_mount_ep(self._src_ep) and self._mount_src is not None and not self._mount_src.read_only:
+                n_del = 0
+                for sel in self._selected_items:
+                    rp = str(sel.get("id") or "").strip("/")
+                    if rp:
+                        self._mount_src.delete(rp)
+                        n_del += 1
+                self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动完成，已清理 {n_del} 项源挂载条目")
+        except Exception as exc:
+            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动后清理源文件告警（目标副本已安全写入）: {exc}")
 
     def _end_during_listing(self, conn: sqlite3.Connection, exc: Exception) -> int:
         if not (isinstance(exc, (CallAbortedError, ListingBlockedError)) or self._risk_hit()):
@@ -577,7 +624,9 @@ class UniversalTransferEngine:
 
         sk = self._src_ep["kind"]
         files: list[dict[str, Any]] = []
-        if _is_mount_ep(self._src_ep):
+        if self._selected_items:
+            st, files = self._scan_selected_source()
+        elif _is_mount_ep(self._src_ep):
             st, files = self._scan_mount_source()
         elif sk == "local":
             st, files = self._scan_local_source()
@@ -857,9 +906,155 @@ class UniversalTransferEngine:
         for i in range(1, len(parts) + 1):
             self._src_expected_dirs.add("/".join(parts[:i]).casefold())
 
-    def _scan_mount_source(self) -> tuple[str, list[dict[str, Any]]]:
+    def _scan_selected_source(self) -> tuple[str, list[dict[str, Any]]]:
+        """按云盘多选条目（文件与文件夹混合）精准扫描源文件，单文件零额外列举。"""
+        sk = self._src_ep["kind"]
+        files: list[dict[str, Any]] = []
+        orig_dir_mode = self._dir_mode
+        self._dir_mode = "keep_root"
+        try:
+            for sel in self._selected_items:
+                ctrl = self._read_control()
+                if ctrl in ("pause", "cancel"):
+                    return ("cancelled" if ctrl == "cancel" else "paused"), files
+                is_dir = bool(sel.get("is_dir"))
+                nm = str(sel.get("name") or "").strip()
+                if sk == "115":
+                    src_api = self._api115_src or self._api115
+                    assert src_api is not None
+                    fid = str(sel.get("fid") or sel.get("id") or "").strip()
+                    if not fid:
+                        continue
+                    if is_dir:
+                        st_d, fl_d = self._scan_115_source_fast(src_api, fid, nm)
+                        if st_d != "done":
+                            return st_d, files
+                        files.extend(fl_d)
+                    else:
+                        pc = str(sel.get("pickcode") or "").strip()
+                        sz = max(0, int(sel.get("size") or 0))
+                        sha1 = str(sel.get("sha1") or "").strip().upper()
+                        mt = max(0, int(sel.get("mtime") or 0))
+                        if not pc or not nm:
+                            try:
+                                info = src_api.get_item_info(fid)
+                                pc = pc or str(info.get("pickcode") or "")
+                                nm = nm or str(info.get("name") or fid)
+                                if sz <= 0:
+                                    sz = max(0, int(info.get("size") or 0))
+                                sha1 = sha1 or str(info.get("sha1") or "").strip().upper()
+                                if mt <= 0:
+                                    mt = max(0, int(info.get("mtime") or 0))
+                            except Exception as exc:
+                                if _is_risk_error(exc):
+                                    raise ListingBlockedError(f"115 源文件查询被限制: {exc}") from exc
+                                self._log(f"[hub115-backup] 补充 115 文件信息失败 (fid={fid}): {exc}")
+                        if not nm:
+                            continue
+                        keep, why = self._filter.evaluate_file(nm, rel_dir="", size=sz, mtime=mt)
+                        st_i = "pending" if keep else "filtered"
+                        rs_i = "" if keep else why
+                        if keep and sz <= 0 and self._dst_ep["kind"] == "115":
+                            st_i, rs_i = "no_sha1", "空文件 (0 B，115 不支持空文件秒传)"
+                        files.append(
+                            {
+                                "src_id": pc or fid,
+                                "fid": fid,
+                                "pickcode": pc,
+                                "rel_dir": "",
+                                "name": nm,
+                                "size": sz,
+                                "sha1": sha1,
+                                "mtime": mt,
+                                "state": st_i,
+                                "reason": rs_i,
+                            }
+                        )
+                elif _is_mount_ep(self._src_ep):
+                    assert self._mount_src is not None
+                    rel_p = str(sel.get("id") or "").strip("/")
+                    if not rel_p:
+                        continue
+                    if is_dir:
+                        st_d, fl_d = self._scan_mount_source(override_root_rel=rel_p)
+                        if st_d != "done":
+                            return st_d, files
+                        files.extend(fl_d)
+                    else:
+                        sz = max(0, int(sel.get("size") or 0))
+                        mt = max(0, int(sel.get("mtime") or 0))
+                        try:
+                            ent = self._mount_src.stat(rel_p)
+                            nm = ent.name or nm
+                            sz = max(0, int(ent.size or 0))
+                            mt = max(0, int(ent.mtime or 0))
+                        except Exception as exc:
+                            self._log(f"[hub115-backup] 读取挂载文件元信息失败 ({rel_p}): {exc}")
+                        if not nm:
+                            nm = rel_p.rsplit("/", 1)[-1]
+                        keep, why = self._filter.evaluate_file(nm, rel_dir="", size=sz, mtime=mt)
+                        st_i = "pending" if keep else "filtered"
+                        rs_i = "" if keep else why
+                        if keep and sz <= 0 and self._dst_ep["kind"] == "115":
+                            st_i, rs_i = "no_sha1", "空文件 (0 B，115 不支持空文件秒传)"
+                        files.append(
+                            {
+                                "src_id": rel_p,
+                                "rel_dir": "",
+                                "name": nm,
+                                "size": sz,
+                                "sha1": "",
+                                "mtime": mt,
+                                "state": st_i,
+                                "reason": rs_i,
+                            }
+                        )
+                elif sk == "gdrive":
+                    assert self._gd_src is not None
+                    gid = str(sel.get("id") or "").strip()
+                    if not gid:
+                        continue
+                    if is_dir:
+                        st_d, fl_d = self._scan_gdrive_source(override_root_id=gid, override_root_name=nm)
+                        if st_d != "done":
+                            return st_d, files
+                        files.extend(fl_d)
+                    else:
+                        sz = max(0, int(sel.get("size") or 0))
+                        sha1 = str(sel.get("sha1") or "").strip().upper()
+                        mt = max(0, int(sel.get("mtime") or 0))
+                        if not nm or (sz <= 0 and not sha1):
+                            try:
+                                meta = self._gd_src.get_file(gid)
+                                nm = nm or str(meta.get("name") or gid)
+                                sz = max(0, int(meta.get("size") or sz))
+                                sha1 = sha1 or str(meta.get("sha1") or meta.get("sha1Checksum") or "").strip().upper()
+                            except Exception as exc:
+                                self._log(f"[hub115-backup] 补充 GD 文件元信息失败 (id={gid}): {exc}")
+                        if not nm:
+                            continue
+                        keep, why = self._filter.evaluate_file(nm, rel_dir="", size=sz, mtime=mt)
+                        files.append(
+                            {
+                                "src_id": gid,
+                                "rel_dir": "",
+                                "name": nm,
+                                "size": sz,
+                                "sha1": sha1,
+                                "mtime": mt,
+                                "state": "pending" if keep else "filtered",
+                                "reason": "" if keep else why,
+                            }
+                        )
+                else:
+                    raise ValueError(f"暂不支持该源类型的多选跨存储传输: {sk!r}")
+        finally:
+            self._dir_mode = orig_dir_mode
+        return "done", files
+
+    def _scan_mount_source(self, *, override_root_rel: Optional[str] = None) -> tuple[str, list[dict[str, Any]]]:
         assert self._mount_src is not None
-        root_rel = str(self._src_ep.get("id") or "").strip("/")
+        root_rel = str(override_root_rel if override_root_rel is not None else (self._src_ep.get("id") or "")).strip("/")
         root_name = root_rel.rsplit("/", 1)[-1] if root_rel else str(self._src_ep.get("mount_name") or "")
         base_rel = root_name if (self._dir_mode == "keep_root" and root_name) else ""
         if base_rel:
@@ -1044,10 +1239,19 @@ class UniversalTransferEngine:
                     )
         return "done", files
 
-    def _scan_gdrive_source(self) -> tuple[str, list[dict[str, Any]]]:
+    def _scan_gdrive_source(
+        self,
+        *,
+        override_root_id: Optional[str] = None,
+        override_root_name: Optional[str] = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
         assert self._gd_src is not None
-        root_id = str(self._src_ep["id"] or "root")
-        root_name = os.path.basename(str(self._src_ep.get("path") or "").rstrip("/"))
+        root_id = str(override_root_id if override_root_id is not None else (self._src_ep["id"] or "root"))
+        root_name = (
+            str(override_root_name).strip()
+            if override_root_name is not None
+            else os.path.basename(str(self._src_ep.get("path") or "").rstrip("/"))
+        )
         start_rel = root_name if (self._dir_mode == "keep_root" and root_name and root_id != "root") else ""
         if start_rel:
             self._keep_root_scope = start_rel.strip("/").casefold()
@@ -1504,7 +1708,8 @@ class UniversalTransferEngine:
                             continue
                         seen_m.add(ent.rel_path)
                         self._index_dst_dir(nrel, ent.rel_path)
-                        q_m.append((ent.rel_path, nrel))
+                        if not (self._sync_mode == "copy" and self._selected_items and nrel.casefold() not in self._src_expected_dirs):
+                            q_m.append((ent.rel_path, nrel))
                     else:
                         self._dst_files_index.setdefault(cur_rel.casefold(), {})[ent.name.casefold()] = {
                             "id": ent.rel_path,
@@ -1694,7 +1899,8 @@ class UniversalTransferEngine:
                                     self._index_dst_dir(nrel, sid)  # 只有这里面的目录会被整删
                                 elif not slashed:
                                     self._mark_dup_dir_chain(cur_rel.casefold())  # 装着它的正常目录链也不得整删
-                                q_gd.append((sid, nrel, depth + 1, inside))
+                                if not (self._sync_mode == "copy" and self._selected_items and nrel.casefold() not in self._src_expected_dirs):
+                                    q_gd.append((sid, nrel, depth + 1, inside))
                         else:
                             d_cf, n_cf = cur_rel.casefold(), nm.casefold()
                             dmap = self._dst_files_index.setdefault(d_cf, {})
@@ -2573,6 +2779,12 @@ class UniversalTransferEngine:
         dst_rel = join_rel_path(dst_parent_rel, final_name)
         part_sz = 16 * 1024 * 1024
         dk = self._dst_ep["kind"]
+        use_p115_fast = (
+            self._src_ep["kind"] == "115"
+            and dk == "local"
+            and hasattr(self._mount_dst, "resolve_abs")
+            and size >= 8 * 1024 * 1024
+        )
         self._save_item_state(item_id, state="uploading", reason=f"流式写入 {dk.upper()} 挂载存储中", dst_cid=dst_parent_rel, sha1=sha1)
         if telem is not None:
             telem.start_item(
@@ -2585,9 +2797,84 @@ class UniversalTransferEngine:
                 dst_kind=dk,
                 size=size,
                 part_size=part_sz,
-                lanes=1,
+                lanes=2 if use_p115_fast else 1,
             )
             telem.set_phase(item_id, "transferring")
+
+        if use_p115_fast:
+            # 115 -> 本机挂载高速路径：IDM 同款双长连接直写落盘（整文件仅 2 次 HTTP GET）
+            self._mount_dst._assert_writable()  # type: ignore[attr-defined]
+            dst_abs = self._mount_dst.resolve_abs(dst_rel, allow_root=False)  # type: ignore[attr-defined]
+            tmp_abs = dst_abs + ".hub115.part"
+            if os.path.islink(dst_abs) or os.path.islink(tmp_abs):
+                raise ValueError(f"安全拦截：目标文件 {final_name!r} 为符号链接，已拒绝覆盖")
+            os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+            src_api = self._api115_src or self._api115
+            assert src_api is not None
+            reader = P115StreamReader(src_api, src_id, expected_size=size, timeout=60.0)
+            t_lock = threading.Lock()
+            ctrl_ts = [0.0]
+            ctrl_val = [""]
+            acc_bytes = [0]
+
+            def _fast_ctrl() -> str:
+                if self._stop_event.is_set():
+                    return "pause"
+                now_c = time.monotonic()
+                if (now_c - ctrl_ts[0]) >= 0.35:
+                    with t_lock:
+                        if (now_c - ctrl_ts[0]) >= 0.35:
+                            ctrl_val[0] = self._read_control()
+                            ctrl_ts[0] = now_c
+                return ctrl_val[0]
+
+            def _on_fast_bytes(lane_idx: int, nb: int) -> None:
+                if telem is None:
+                    return
+                with t_lock:
+                    telem.on_dl_bytes(item_id, nb)
+                    telem.on_up_bytes(item_id, lane_idx, nb)
+                    acc_bytes[0] += nb
+                    if acc_bytes[0] >= part_sz:
+                        telem.on_part_committed(item_id, lane_idx, acc_bytes[0])
+                        acc_bytes[0] = 0
+
+            try:
+                calc_sha = reader.download_to_file(
+                    tmp_abs,
+                    lanes=2,
+                    on_bytes=_on_fast_bytes,
+                    check_stop=_fast_ctrl,
+                    rate_wait=(lambda nb: self._rate_lim.wait(nb, self._stop_event)) if self._rate_lim is not None else None,
+                )
+                if sha1 and len(sha1) == 40 and calc_sha != sha1:
+                    raise RuntimeError(f"写入 SHA-1 校验不一致 (期望 {sha1[:10]} 实得 {calc_sha[:10]})")
+                os.replace(tmp_abs, dst_abs)
+                if mtime > 0:
+                    try:
+                        os.utime(dst_abs, (mtime, mtime))
+                    except OSError:
+                        pass
+                self._save_item_state(
+                    item_id,
+                    state="ok",
+                    via="upload",
+                    reason=f"双连接直写 {dk.upper()} 挂载存储完成",
+                    fid=dst_rel,
+                    dst_cid=dst_parent_rel,
+                    bytes_sent=size,
+                    sha1=calc_sha,
+                )
+                return
+            except Exception:
+                try:
+                    if os.path.exists(tmp_abs):
+                        os.remove(tmp_abs)
+                except OSError:
+                    pass
+                raise
+            finally:
+                reader.close()
 
         read_fn, close_src = self._open_src_reader(src_id, size)
         try:
@@ -2596,12 +2883,24 @@ class UniversalTransferEngine:
             off = [0]
             pno = [1]
             p_acc = [0]
+            ctrl_ts = [0.0]
+            ctrl_val = [""]
+
+            def _stream_ctrl() -> str:
+                if self._stop_event.is_set():
+                    return "pause"
+                now_c = time.monotonic()
+                if (now_c - ctrl_ts[0]) >= 0.35:
+                    ctrl_val[0] = self._read_control()
+                    ctrl_ts[0] = now_c
+                return ctrl_val[0]
 
             def _read_chunk(want: int) -> bytes:
                 if size > 0 and off[0] >= size:
                     return b""
-                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
-                    raise InterruptedError(self._read_control() or "pause")
+                st_c = _stream_ctrl()
+                if st_c in ("pause", "cancel"):
+                    raise InterruptedError(st_c)
                 step = min(len(buf), int(want or len(buf)))
                 if size > 0:
                     step = min(step, size - off[0])
@@ -2633,7 +2932,7 @@ class UniversalTransferEngine:
                 expected_size=size,
                 mtime=mtime,
                 atomic=True,
-                check_stop=lambda: (self._read_control() if not self._stop_event.is_set() else "pause"),
+                check_stop=_stream_ctrl,
             )
             if off[0] != size and size > 0:
                 raise RuntimeError(f"写入长度不完整 ({off[0]}/{size})")
@@ -2685,6 +2984,7 @@ class UniversalTransferEngine:
         if blk:
             raise ValueError(why)
         part_sz = 16 * 1024 * 1024
+        use_p115_fast = self._src_ep["kind"] == "115" and size >= 8 * 1024 * 1024
         self._save_item_state(item_id, state="uploading", reason="流式下载写入本机中", dst_cid=dst_dir_abs, sha1=sha1)
         if telem is not None:
             telem.start_item(
@@ -2697,9 +2997,77 @@ class UniversalTransferEngine:
                 dst_kind="local",
                 size=size,
                 part_size=part_sz,
-                lanes=1,
+                lanes=2 if use_p115_fast else 1,
             )
             telem.set_phase(item_id, "transferring")
+
+        if use_p115_fast:
+            src_api = self._api115_src or self._api115
+            assert src_api is not None
+            reader = P115StreamReader(src_api, src_id, expected_size=size, timeout=60.0)
+            t_lock = threading.Lock()
+            ctrl_ts = [0.0]
+            ctrl_val = [""]
+            acc_bytes = [0]
+
+            def _fast_ctrl_l() -> str:
+                if self._stop_event.is_set():
+                    return "pause"
+                now_c = time.monotonic()
+                if (now_c - ctrl_ts[0]) >= 0.35:
+                    with t_lock:
+                        if (now_c - ctrl_ts[0]) >= 0.35:
+                            ctrl_val[0] = self._read_control()
+                            ctrl_ts[0] = now_c
+                return ctrl_val[0]
+
+            def _on_fast_bytes_l(lane_idx: int, nb: int) -> None:
+                if telem is None:
+                    return
+                with t_lock:
+                    telem.on_dl_bytes(item_id, nb)
+                    telem.on_up_bytes(item_id, lane_idx, nb)
+                    acc_bytes[0] += nb
+                    if acc_bytes[0] >= part_sz:
+                        telem.on_part_committed(item_id, lane_idx, acc_bytes[0])
+                        acc_bytes[0] = 0
+
+            try:
+                calc_sha = reader.download_to_file(
+                    dst_part,
+                    lanes=2,
+                    on_bytes=_on_fast_bytes_l,
+                    check_stop=_fast_ctrl_l,
+                    rate_wait=(lambda nb: self._rate_lim.wait(nb, self._stop_event)) if self._rate_lim is not None else None,
+                )
+                if sha1 and len(sha1) == 40 and calc_sha != sha1:
+                    raise RuntimeError(f"写入 SHA-1 校验不一致 (期望 {sha1[:10]} 实得 {calc_sha[:10]})")
+                os.replace(dst_part, dst_final)
+                if mtime > 0:
+                    try:
+                        os.utime(dst_final, (mtime, mtime))
+                    except OSError:
+                        pass
+                self._save_item_state(
+                    item_id,
+                    state="ok",
+                    via="upload",
+                    reason="双连接直写本机完成",
+                    fid=dst_final,
+                    dst_cid=dst_dir_abs,
+                    bytes_sent=size,
+                    sha1=calc_sha,
+                )
+                return
+            except Exception:
+                try:
+                    if os.path.exists(dst_part):
+                        os.remove(dst_part)
+                except OSError:
+                    pass
+                raise
+            finally:
+                reader.close()
 
         read_fn, close_src = self._open_src_reader(src_id, size)
         try:
@@ -3906,6 +4274,8 @@ class UniversalTransferEngine:
             self._dir_mode = str(opts.get("dir_mode") or "contents").strip().lower()
             self._conflict = str(opts.get("conflict") or "replace").strip().lower()
             self._clean_empty = bool(opts.get("clean_empty_dirs", True))
+            self._selected_items = [dict(x) for x in (opts.get("selected_items") or []) if isinstance(x, Mapping)]
+            self._move_delete_source = bool(opts.get("move_delete_source", False))
             filt_raw = opts.get("filters") if isinstance(opts.get("filters"), Mapping) else {}
             if not filt_raw and opts.get("file_filter"):
                 filt_raw = {"preset": opts.get("file_filter")}
@@ -4118,6 +4488,8 @@ class UniversalTransferEngine:
                 else:
                     final_st = "done"
                     conn.execute("UPDATE rapid_jobs SET state='done', current_name='', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
+            if final_st == "done" and self._move_delete_source and self._selected_items:
+                self._cleanup_moved_sources(conn)
 
             self._record_rule_result(conn)
 

@@ -3190,3 +3190,66 @@ tr.dp-df-same-weak { opacity: .76; }
 @media (max-width: 760px) {
     .dp-bar-tools { display: none; }
 }
+
+/* ================= Emby 删片联动范围与系统日志分栏 ================= */
+.ed-scope-box {
+    margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+    background: var(--panel-2); border: 1px solid var(--border);
+}
+.ed-scope-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ed-scope-lbl { font-size: 13px; font-weight: 600; color: var(--text); }
+.ed-scope-all {
+    margin-top: 10px; padding: 9px 12px; border-radius: 8px; font-size: 12.5px; color: var(--success);
+    background: var(--success-soft); border: 1px solid rgba(16, 185, 129, .26);
+}
+.ed-map-picker { margin-top: 10px; }
+.ed-map-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.ed-map-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.ed-map-grid { display: flex; flex-wrap: wrap; gap: 7px; max-height: 180px; overflow: auto; padding: 2px 0; }
+.ed-map-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text-2);
+    font-size: 12.5px; cursor: pointer; user-select: none; transition: all .14s;
+}
+.ed-map-chip:hover { border-color: var(--border-strong); color: var(--text); }
+.ed-map-chip.on {
+    background: var(--primary-soft); border-color: rgba(47, 124, 246, .48);
+    color: var(--primary-2); font-weight: 600;
+}
+.ed-map-chip.off { opacity: .65; }
+.ed-map-chip .ed-off-tag { font-size: 10.5px; padding: 1px 5px; border-radius: 4px; background: var(--panel-3); color: var(--muted); font-weight: 500; }
+.ed-foot-bar { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.ed-log-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.ed-log-pager { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+#edStatusBadge .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+/* ================= 云盘：跨存储移动/复制目标选择器 ================= */
+.drv-mv-tbar {
+    display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px;
+    padding: 8px 10px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border);
+}
+.drv-mv-tlbl { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; padding-top: 5px; }
+.drv-mv-targets { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+.drv-mv-tpill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text-2);
+    font-size: 12px; cursor: pointer; transition: all .14s; white-space: nowrap;
+}
+.drv-mv-tpill:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
+.drv-mv-tpill.on {
+    background: var(--primary-soft); border-color: rgba(47, 124, 246, .52);
+    color: var(--primary-2); font-weight: 600;
+}
+.drv-mv-tpill:disabled { opacity: .45; cursor: not-allowed; }
+.drv-mv-tpill .mv-ktag {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--panel-3); color: var(--muted); font-weight: 600;
+}
+.drv-mv-tpill.on .mv-ktag { background: rgba(47, 124, 246, .22); color: var(--primary-2); }
+.drv-mv-xopts {
+    display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
+    margin-top: 10px; padding: 8px 10px; border-radius: 9px;
+    background: var(--panel-2); border: 1px solid var(--border);
+}
+.drv-mv-xopt { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.drv-mv-xopt span { white-space: nowrap; }
+.drv-mv-xopt select.input { height: 28px; padding: 2px 8px; font-size: 12px; min-width: 120px; width: auto; }

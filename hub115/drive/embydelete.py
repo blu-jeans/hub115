@@ -165,7 +165,7 @@ class EmbyDeleteService:
             raise ValueError("缺少 Item")
         cfg, kind, path = self._cfg(), item.get("Type"), str(item.get("Path") or "")
         hit = _locate(cfg, path) if kind in _KINDS else None
-        if hit is None or not (hit[0].enabled and hit[0].emby_delete) or (
+        if hit is None or not cfg.emby_delete_allows(hit[0]) or (
             kind in ("Movie", "Episode") and not hit[1].lower().endswith(".strm")
         ):
             self._log.info("[hub115-embydel] 忽略 %s：类型、路径或映射开关不符（Type=%.20r）", event, kind)
@@ -345,7 +345,7 @@ class EmbyDeleteService:
 
     @staticmethod
     def _mapping(conn: Any, cfg: HubConfig, rec: dict[str, Any]) -> tuple[Path, int]:
-        m = next((x for x in cfg.mappings if x.name == rec["mapping"] and x.enabled and x.emby_delete), None)
+        m = next((x for x in cfg.mappings if x.name == rec["mapping"] and cfg.emby_delete_allows(x)), None)
         row = load_mapping_row(conn, rec["mapping"])
         if m is None or row is None:
             raise _Refuse("映射已停用或未开启删片联动")

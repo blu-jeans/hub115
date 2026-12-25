@@ -26,7 +26,7 @@ from ..drive.scope import load_mapping_scopes, resolve_dir_scope
 from ..drive.service import DriveBusyError, DriveError, DriveNotFoundError, DriveService
 from ..sync.remote import dir_parts_excluded
 
-MAX_LINES, MAX_URL_LEN, MAX_OFFLINE, MAX_BATCH_OPS, MAX_RECEIVE, SHARE_PAGE, MAX_SEEN = 200, 4096, 50, 200, 500, 100, 2000
+MAX_LINES, MAX_URL_LEN, MAX_OFFLINE, MAX_BATCH_OPS, MAX_RECEIVE, SHARE_PAGE, MAX_SEEN = 500, 4096, 50, 200, 500, 100, 2000
 _LINKS_CACHE_TTL = 120.0
 _OFFLINE_SCHEMES = ("magnet:?", "ed2k://", "http://", "https://")
 _DOMAINS_115 = ("115.com", "115cdn.com", "anxia.com")

@@ -278,7 +278,7 @@
         tasks: { title: "任务中心", load: (sub) => (window.HubTasks ? window.HubTasks.load(sub) : Promise.resolve()) },
         users: { title: "用户管理", load: () => loadUsersPage() },
         pool: { title: "账号与缓存", load: () => loadPoolPage() },
-        logs: { title: "系统日志", load: () => loadLogs() },
+        logs: { title: "系统日志", load: (sub) => loadLogs(sub) },
         settings: { title: "系统设置", load: (sub) => loadSettings(sub) },
     };
 
@@ -699,16 +699,20 @@
 
     function renderMapCardsHtml(list, opt) {
         const hideChk = opt && opt.hideCheck;
+        const pol = (S.ov && S.ov.sync_policy) || {};
+        const edAll = !!(pol.emby_delete && pol.emby_delete_scope === "all");
         return list.map((m) => {
             const db = m.db || {}, v = db.videos || {}, bs = v.by_state || {};
             const tot = Number(v.total || 0), synced = Number(bs.synced || 0);
             const pct = tot ? Math.round((synced / tot) * 100) : 0;
             const sel = !hideChk && S.selected.has(m.name);
+            const edOn = (edAll && m.enabled) || !!m.emby_delete;
             return `<div class="map-card ${m.enabled ? "" : "off"} ${sel ? "sel" : ""}" data-name="${esc(m.name)}">
                 <div class="map-head">
                     ${hideChk ? "" : `<input type="checkbox" data-sel ${sel ? "checked" : ""}>`}
                     <div class="map-title" title="${esc(m.display)}">${esc(m.display)}</div>
                     <span class="badge b-blue">${esc(groupLabel(m.effective_group))}</span>
+                    ${edOn ? `<span class="badge b-amber" title="${edAll ? "全局删片联动已覆盖全部启用映射" : "已勾选 Emby 删片联动"}">删片联动</span>` : ""}
                     <label class="switch" style="margin-left:auto" title="启用/停用"><input type="checkbox" data-toggle ${m.enabled ? "checked" : ""}><span></span></label>
                 </div>
                 <div class="map-nums">
@@ -966,6 +970,8 @@
         $$("#syncModeSeg button").forEach((b) => b.classList.toggle("on", b.dataset.v === S.syncMode));
         $("#libFilterSeg").style.display = isEmby ? "" : "none";
         $("#mapGroupSeg").style.display = isEmby ? "none" : "";
+        const selAllBtn = $("#mapSelectAllBtn");
+        if (selAllBtn) selAllBtn.style.display = isEmby ? "none" : "";
         $("#libWallWrap").style.display = isEmby ? "" : "none";
         $("#allDirsWrap").style.display = isEmby ? "none" : "";
 
@@ -976,6 +982,11 @@
             $("#mapGroupSeg").innerHTML = groups.map((g) => `<button class="${S.mapFilter === g.key ? "on" : ""}" data-filter="${esc(g.key)}">${esc(g.label)}</button>`).join("");
             const list = (ov.mappings || []).filter((m) => S.mapFilter === "all" || m.effective_group === S.mapFilter);
             $("#mapGrid").innerHTML = list.length ? renderMapCardsHtml(list) : `<div class="card empty" style="grid-column:1/-1">该分组下暂无映射</div>`;
+            if (selAllBtn) {
+                const allIn = list.length > 0 && list.every((m) => S.selected.has(m.name));
+                selAllBtn.textContent = allIn ? "取消全选" : `全选本组 (${list.length})`;
+                selAllBtn.disabled = !list.length;
+            }
             updateBatchBar();
         }
         renderSyncHistory();
@@ -985,6 +996,13 @@
         const n = S.selected.size;
         $("#batchBar").classList.toggle("show", n > 0);
         $("#batchCount").textContent = n;
+        const selAllBtn = $("#mapSelectAllBtn");
+        if (selAllBtn && S.ov) {
+            const list = (S.ov.mappings || []).filter((m) => S.mapFilter === "all" || m.effective_group === S.mapFilter);
+            const allIn = list.length > 0 && list.every((m) => S.selected.has(m.name));
+            selAllBtn.textContent = allIn ? "取消全选" : `全选本组 (${list.length})`;
+            selAllBtn.disabled = !list.length;
+        }
     }
 
     function renderSyncHistory() {
@@ -1569,8 +1587,25 @@
     }
 
     // ============================================================ 5. 系统日志
-    async function loadLogs() {
+    async function loadLogs(sub) {
+        if (Array.isArray(sub) && sub[0]) {
+            S.logKind = String(sub[0]);
+        }
+        $$("#logSeg button").forEach((x) => x.classList.toggle("on", x.dataset.v === S.logKind));
+        const isEd = S.logKind === "emby_delete";
+        const logCard = $("#logCard");
+        const edPane = $("#logEdPane");
+        const clrBtn = $("#logClearBtn");
+        if (logCard) logCard.style.display = isEd ? "none" : "";
+        if (edPane) edPane.style.display = isEd ? "" : "none";
+        if (clrBtn) clrBtn.style.display = isEd ? "none" : "";
         const q = $("#logSearch").value.trim();
+        if (isEd) {
+            if (window.HubEmbyDelete && typeof window.HubEmbyDelete.loadLogPane === "function") {
+                await window.HubEmbyDelete.loadLogPane({ query: q });
+            }
+            return;
+        }
         const d = await api(`/api/logs?kind=${encodeURIComponent(S.logKind)}&q=${encodeURIComponent(q)}&limit=400`);
         const entries = d.entries || [];
         const TAG = { play: ["播放", "b-green"], mediainfo: ["MediaInfo", "b-cyan"], media: ["媒体探测", "b-amber"], sync: ["同步", "b-blue"], gateway: ["MediaInfo", "b-cyan"], web: ["面板", "b-violet"] };
@@ -1682,7 +1717,7 @@
         if (window.HubRecycle && typeof window.HubRecycle.loadSettingsCard === "function") {
             window.HubRecycle.loadSettingsCard();
         }
-        if (window.HubEmbyDelete) window.HubEmbyDelete.loadSettingsCard();
+        if (window.HubEmbyDelete) window.HubEmbyDelete.loadSettingsCard(st, S.ov);
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
     }
@@ -1709,6 +1744,9 @@
             if (k === "telegram.proxy" && !v && S.settings && S.settings.telegram && S.settings.telegram.proxy_auth_set) continue;
             setPath(patch, k, v);
         }
+        if (patch.emby_delete && window.HubEmbyDelete && typeof window.HubEmbyDelete.collectPatch === "function") {
+            Object.assign(patch.emby_delete, window.HubEmbyDelete.collectPatch());
+        }
         try {
             await api("/api/settings", { body: patch });
             S.ov = null;
@@ -1722,6 +1760,11 @@
             if (fresh) {
                 S.settings = fresh;
                 fillSettingsScope(fresh, scope);
+            }
+            if (patch.emby_delete && window.HubEmbyDelete) {
+                const freshOv = await api("/api/overview").catch(() => null);
+                if (freshOv) S.ov = freshOv;
+                window.HubEmbyDelete.loadSettingsCard(fresh || S.settings, S.ov);
             }
         } catch (e) { toast("保存失败：" + e.message, "err"); }
     }
@@ -1779,6 +1822,9 @@
         $("#mfType").value = m ? String(m.files_type_filter || 0) : "0";
         $("#mfEnabled").checked = m ? m.enabled !== false : true;
         $("#mfEmbyDelete").checked = !!(m && m.emby_delete);
+        const edHint = $("#mfEmbyDeleteHint");
+        const edAllGlobal = !!(S.ov && S.ov.sync_policy && S.ov.sync_policy.emby_delete_scope === "all");
+        if (edHint) edHint.textContent = edAllGlobal ? "（当前全局已设为「全部已启用映射」生效，无需逐库勾选）" : "";
         $("#mfDeleteBtn").style.display = m ? "" : "none";
         $("#mapModal").classList.add("show");
     }
@@ -1992,6 +2038,54 @@
         $("#batchRunBtn").onclick = () => startRun({ scope: "mappings", mappings: Array.from(S.selected) }, { apply: true });
         $("#batchPreviewBtn").onclick = () => startRun({ scope: "mappings", mappings: Array.from(S.selected) }, { apply: false });
         $("#batchClearBtn").onclick = () => { S.selected.clear(); renderSyncPage(); };
+        $("#mapSelectAllBtn")?.addEventListener("click", () => {
+            const list = ((S.ov && S.ov.mappings) || []).filter((m) => S.mapFilter === "all" || m.effective_group === S.mapFilter);
+            if (!list.length) return;
+            const allIn = list.every((m) => S.selected.has(m.name));
+            list.forEach((m) => { if (allIn) S.selected.delete(m.name); else S.selected.add(m.name); });
+            renderSyncPage();
+        });
+        $("#batchEditBtn")?.addEventListener("click", () => {
+            if (!S.selected.size) { toast("请先勾选要批量设置的映射", "info"); return; }
+            $("#batchMapTitle").textContent = `批量设置映射（已选 ${S.selected.size} 个）`;
+            ["#bmEmbyDelete", "#bmEnabled", "#bmMetaUp", "#bmSubs", "#bmMeta", "#bmAdopt"].forEach((sel) => {
+                const el = $(sel);
+                if (el) el.value = "";
+            });
+            $("#batchMapModal").classList.add("show");
+        });
+        $("#batchMapSaveBtn")?.addEventListener("click", async () => {
+            const names = Array.from(S.selected);
+            if (!names.length) return;
+            const patch = {};
+            const addBool = (sel, key) => {
+                const v = $(sel) ? $(sel).value : "";
+                if (v === "true") patch[key] = true;
+                else if (v === "false") patch[key] = false;
+            };
+            const addTri = (sel, key) => {
+                const v = $(sel) ? $(sel).value : "";
+                if (v === "inherit") patch[key] = null;
+                else if (v === "true") patch[key] = true;
+                else if (v === "false") patch[key] = false;
+            };
+            addBool("#bmEmbyDelete", "emby_delete");
+            addBool("#bmEnabled", "enabled");
+            addBool("#bmMetaUp", "metadata_upload");
+            addTri("#bmSubs", "subtitles");
+            addTri("#bmMeta", "metadata");
+            addTri("#bmAdopt", "adopt_existing_strm");
+            if (!Object.keys(patch).length) { toast("请至少选择一项要修改的设置", "info"); return; }
+            const btn = $("#batchMapSaveBtn");
+            btn.disabled = true;
+            try {
+                const r = await api("/api/mappings/batch", { body: { names, patch } });
+                $("#batchMapModal").classList.remove("show");
+                toast(`已批量更新 ${r.updated || names.length} 个映射`, "ok");
+                await loadSyncPage(true);
+            } catch (e) { toast(e.message, "err"); }
+            finally { btn.disabled = false; }
+        });
         $("#mfBrowseBtn").onclick = () => browseDir($("#mfLocal").value.trim() || "/mnt");
         $("#dirGoBtn").onclick = () => browseDir($("#dirCur").value.trim() || "/");
         $("#dirPickBtn").onclick = () => { $("#mfLocal").value = $("#dirCur").value.trim(); $("#dirModal").classList.remove("show"); };

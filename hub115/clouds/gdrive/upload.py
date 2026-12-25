@@ -172,8 +172,8 @@ class GDriveWriter:
             sock = getattr(conn, "sock", None)
             if sock is not None:
                 try:
+                    # 仅设 TCP_NODELAY；严禁手动设 SO_SNDBUF 以保留 Linux tcp_wmem 动态发送窗口自动调优
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
                 except OSError:
                     pass
             n = len(data)

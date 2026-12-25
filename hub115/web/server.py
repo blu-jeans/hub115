@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from logging import Logger
 from pathlib import Path
@@ -576,6 +577,224 @@ class WebApp:
             conn.close()
         self.rapid_runner.kick()
         return {"ok": True, "job_id": jid, "job": job}
+
+    def drive_create_transfer(self, body: dict[str, Any]) -> dict[str, Any]:
+        """云盘文件跨存储复制 / 移动 / 下载到本地存储统一入口（支持 115 主/副号、GD、本地/SMB/SFTP 全组合）。"""
+        mode = str(body.get("mode") or "copy").strip().lower()
+        if mode not in ("copy", "move"):
+            raise ValueError("mode 仅支持 copy 或 move")
+        src_in = body.get("src") if isinstance(body.get("src"), Mapping) else {}
+        dst_in = body.get("dst") if isinstance(body.get("dst"), Mapping) else {}
+        items_raw = body.get("items") if isinstance(body.get("items"), list) else []
+        if not items_raw:
+            raise ValueError("请先勾选至少一个文件或文件夹")
+
+        def _build_ep(raw: Mapping[str, Any], role: str) -> tuple[dict[str, Any], bool]:
+            """返回 (normalized_endpoint, read_only)。"""
+            k = str(raw.get("kind") or "115").strip().lower()
+            if k == "115":
+                cid = str(raw.get("cid") or raw.get("id") or "0").strip() or "0"
+                path_s = str(raw.get("path") or "").strip() or ("/根目录" if cid == "0" else f"cid:{cid}")
+                return normalize_endpoint(
+                    {"kind": "115", "account_id": 0, "drive_name": "115 主账号", "id": cid, "path": path_s},
+                    role=role,
+                ), False
+            if k == "p115":
+                aid = int(raw.get("p115_id") or raw.get("account_id") or 0)
+                rt_p = self.p115_extra_reg.get_account_runtime(aid)
+                if not rt_p.enabled:
+                    raise BackupRuleError(f"115 账号「{rt_p.name}」已停用", status=403)
+                cid = str(raw.get("cid") or raw.get("id") or "0").strip() or "0"
+                path_s = str(raw.get("path") or "").strip() or ("/根目录" if cid == "0" else f"cid:{cid}")
+                return normalize_endpoint(
+                    {
+                        "kind": "115",
+                        "account_id": aid,
+                        "account_name": rt_p.name,
+                        "drive_name": rt_p.name,
+                        "id": cid,
+                        "path": path_s,
+                    },
+                    role=role,
+                ), False
+            if k in ("gd", "gdrive"):
+                did = int(raw.get("drive_id") or 0)
+                pub_g = self.clouds.get_drive_public(did)
+                if not pub_g:
+                    raise BackupRuleError(f"未找到 Google Drive 存储 (id={did})", status=404)
+                fid = str(raw.get("cid") or raw.get("id") or raw.get("folder_id") or "root").strip() or "root"
+                path_s = str(raw.get("path") or "").strip() or ("/我的云端硬盘" if fid == "root" else f"/{fid}")
+                return normalize_endpoint(
+                    {
+                        "kind": "gdrive",
+                        "drive_id": did,
+                        "drive_name": str(pub_g.get("name") or f"GD #{did}"),
+                        "id": fid,
+                        "path": path_s,
+                        "corpus": str(raw.get("corpus") or ""),
+                        "shared_drive_id": str(raw.get("shared_drive_id") or ""),
+                    },
+                    role=role,
+                ), False
+            if k == "mount":
+                mid = int(raw.get("mount_id") or 0)
+                rt_m = self.mounts.get_mount_runtime(mid)
+                if not rt_m.enabled:
+                    raise BackupRuleError(f"存储「{rt_m.name}」已停用", status=403)
+                ro = bool((rt_m.options or {}).get("read_only", False))
+                rp = str(raw.get("path") if raw.get("path") is not None else (raw.get("cid") or "")).strip("/")
+                return normalize_endpoint(
+                    {
+                        "kind": rt_m.kind,
+                        "mount_id": mid,
+                        "mount_name": rt_m.name,
+                        "drive_name": rt_m.name,
+                        "id": rp,
+                        "path": f"/{rp}" if rp else "/",
+                    },
+                    role=role,
+                ), ro
+            raise ValueError(f"不支持的存储类型: {k!r}")
+
+        src_ep, src_ro = _build_ep(src_in, "src")
+        dst_ep, dst_ro = _build_ep(dst_in, "dst")
+        if dst_ro:
+            raise BackupRuleError(f"目标存储「{dst_ep.get('drive_name')}」已设为只读模式，不可写入", status=403)
+        if mode == "move":
+            if src_ep["kind"] == "gdrive":
+                raise BackupRuleError("Google Drive 源暂不支持跨存储「移动」（防误删云端源），请改用「复制」", status=400)
+            if src_ro:
+                raise BackupRuleError(f"源存储「{src_ep.get('drive_name')}」为只读模式，不可移动，请改用「复制」", status=400)
+
+        clean_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for it in items_raw:
+            if not isinstance(it, Mapping):
+                continue
+            iid = str(it.get("id") or it.get("fid") or "").strip()
+            if not iid or iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            clean_items.append(
+                {
+                    "id": iid,
+                    "fid": str(it.get("fid") or iid),
+                    "pickcode": str(it.get("pickcode") or ""),
+                    "name": str(it.get("name") or "").strip(),
+                    "is_dir": bool(it.get("is_dir")),
+                    "size": max(0, int(it.get("size") or 0)),
+                    "sha1": str(it.get("sha1") or "").strip().upper(),
+                    "mtime": max(0, int(it.get("mtime") or 0)),
+                }
+            )
+        if not clean_items:
+            raise ValueError("未找到有效的源条目")
+
+        # 源为 115 主账号跨存储移动时，拦截受保护 Emby 映射根目录
+        if mode == "move" and src_ep["kind"] == "115" and int(src_ep.get("account_id") or 0) == 0:
+            pv = self.drive.preview_impact(
+                op="move",
+                fids=[x["fid"] for x in clean_items],
+                from_cid=str(src_ep["id"] or "0"),
+                dst_cid="0",
+            )
+            if pv.get("blocked"):
+                raise BackupRuleError(str(pv["blocked"][0].get("reason") or "所选包含受保护的 Emby 映射根目录，不可移动"), status=403)
+
+        # 同挂载存储内跨目录复制时，防将目录复制到自身或其子目录
+        if (
+            src_ep["kind"] == dst_ep["kind"]
+            and int(src_ep.get("mount_id") or 0) > 0
+            and int(src_ep.get("mount_id") or 0) == int(dst_ep.get("mount_id") or 0)
+        ):
+            dr = str(dst_ep.get("id") or "").strip("/")
+            for it in clean_items:
+                if it["is_dir"]:
+                    sr = str(it["id"]).strip("/")
+                    if sr and (dr == sr or dr.startswith(sr + "/")):
+                        raise ValueError(f"不能将目录「{it['name']}」复制到自身或其子目录")
+
+        conflict = str(body.get("conflict") or "skip").strip().lower()
+        if conflict not in ("skip", "replace", "rename"):
+            conflict = "skip"
+        transfer_mode = str(body.get("transfer_mode") or "rapid_then_upload").strip().lower()
+        if transfer_mode not in ("rapid_only", "rapid_then_upload"):
+            transfer_mode = "rapid_then_upload"
+
+        # GD -> 115 主账号的复制沿用成熟高速 RapidEngine
+        if src_ep["kind"] == "gdrive" and dst_ep["kind"] == "115" and int(dst_ep.get("account_id") or 0) == 0 and mode == "copy":
+            return self.rapid_create_job(
+                {
+                    "drive_id": int(src_ep["drive_id"]),
+                    "ids": [x["id"] for x in clean_items],
+                    "dst_cid": str(dst_ep["id"]),
+                    "options": {
+                        "transfer_mode": transfer_mode,
+                        "sync_mode": "copy",
+                        "dir_mode": "keep_root",
+                        "conflict": conflict,
+                        "src_endpoint": src_ep,
+                        "dst_endpoint": dst_ep,
+                    },
+                }
+            )
+
+        target_maps: list[str] = []
+        if dst_ep["kind"] == "115" and int(dst_ep.get("account_id") or 0) == 0:
+            conn_sc = connect(self.cfg.db_path, readonly=True) if self.cfg.db_path.is_file() else None
+            try:
+                scopes = load_mapping_scopes(conn_sc, self.cfg)
+            finally:
+                if conn_sc is not None:
+                    conn_sc.close()
+            dp = str(dst_ep.get("path") or "").rstrip("/")
+            dc = str(dst_ep.get("id") or "")
+            for s in scopes:
+                if s.enabled and (
+                    (s.cloud_cid and dc == s.cloud_cid)
+                    or (s.cloud_path and s.cloud_path != "/" and (dp == s.cloud_path or dp.startswith(s.cloud_path + "/")))
+                ):
+                    target_maps.append(s.name)
+
+        gd_ref = int(src_ep["drive_id"]) if src_ep["kind"] == "gdrive" else (int(dst_ep["drive_id"]) if dst_ep["kind"] == "gdrive" else None)
+        label_src = str(src_ep.get("drive_name") or src_ep["kind"])
+        if len(clean_items) == 1:
+            src_summary = clean_items[0]["name"] or clean_items[0]["id"]
+        else:
+            src_summary = f"{clean_items[0]['name'] or clean_items[0]['id']} 等 {len(clean_items)} 项"
+        options = {
+            "transfer_mode": transfer_mode,
+            "sync_mode": "copy",
+            "dir_mode": "keep_root",
+            "preserve_structure": True,
+            "conflict": conflict,
+            "file_filter": "all",
+            "filters": {},
+            "clean_empty_dirs": False,
+            "concurrency": int(self.cfg.rapid.concurrency or 4),
+            "src_endpoint": src_ep,
+            "dst_endpoint": dst_ep,
+            "selected_items": clean_items,
+            "move_delete_source": mode == "move",
+        }
+        conn_j = connect(self.cfg.db_path, readonly=False)
+        try:
+            jid = rapid_job_create(
+                conn_j,
+                drive_id=gd_ref,
+                drive_name=f"{'移动' if mode == 'move' else '复制'} · {label_src}: {src_summary}"[:120],
+                src_items=[{"id": x["id"], "name": x["name"], "is_dir": x["is_dir"]} for x in clean_items],
+                dst_cid=str(dst_ep["id"]),
+                dst_path=f"{dst_ep.get('drive_name') or dst_ep['kind']}:{dst_ep.get('path') or '/'}",
+                options=options,
+                target_mappings=target_maps,
+                rule_id=None,
+            )
+            job_obj = rapid_job_get(conn_j, jid)
+        finally:
+            conn_j.close()
+        self.rapid_runner.kick()
+        return {"ok": True, "job_id": jid, "job": job_obj}
 
     # ------------------------------------------------------------ 备份计划与 24h 实体上传配额
 
@@ -1529,6 +1748,8 @@ class WebApp:
                 "adopt": self.cfg.safety.adopt_existing_strm,
                 "preserve_mtime": self.cfg.safety.preserve_mtime_on_rewrite,
                 "prune_orphan": self.cfg.safety.prune_orphan_strm,
+                "emby_delete": self.cfg.emby_delete.enabled,
+                "emby_delete_scope": self.cfg.emby_delete.scope,
             },
             "warnings": list(self.cfg.warnings),
             "totals": totals,
@@ -2997,6 +3218,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
         },
         "emby_delete": {
             "enabled": cfg.emby_delete.enabled,
+            "scope": cfg.emby_delete.scope,
             "token": "",
             "token_set": bool(cfg.emby_delete.token),
             "max_files_per_event": cfg.emby_delete.max_files_per_event,
@@ -4712,6 +4934,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     name=str(body.get("name") or ""),
                 )
                 self._json(200, res)
+            elif path == "/api/drive/transfer":
+                self._json(200, app.drive_create_transfer(body))
             elif path == "/api/drive/copy":
                 raw_dst = body.get("dst_cid")
                 if raw_dst is None or str(raw_dst).strip() == "":
@@ -4858,6 +5082,22 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     finally:
                         conn_lf.close()
                 self._json(200, {"ok": True})
+            elif path == "/api/mappings/batch":
+                b_names = body.get("names")
+                b_patch = body.get("patch")
+                if not isinstance(b_names, list) or not isinstance(b_patch, dict):
+                    raise ValueError("names 须为数组且 patch 须为对象")
+                prev_enabled = {m.name for m in app.cfg.mappings if m.enabled}
+                cfg, n_upd = app.store.batch_update_mappings([str(x) for x in b_names], dict(b_patch))
+                app.reload_cfg(cfg)
+                new_enabled = {m.name for m in cfg.mappings if m.enabled}
+                if cfg.life.enabled and (new_enabled - prev_enabled) and cfg.db_path.is_file():
+                    conn_lf = connect(cfg.db_path, readonly=False)
+                    try:
+                        life_set_state(conn_lf, needs_full=1)
+                    finally:
+                        conn_lf.close()
+                self._json(200, {"ok": True, "updated": n_upd, "warnings": list(cfg.warnings)})
             elif path == "/api/mappings/reorder":
                 cfg = app.store.reorder_mappings([str(x) for x in (body.get("names") or [])])
                 app.reload_cfg(cfg)

@@ -208,15 +208,19 @@ def _merge_webhook(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_emby_delete(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
-    """token 留空即保留。"""
+    """token 留空即保留；scope 默认 selected（写入配置时省略默认值保持整洁）。"""
     cur = cur if isinstance(cur, dict) else {}
-    new = {**cur, **{k: patch[k] for k in ("enabled", "max_files_per_event", "max_files_per_day") if k in patch}}
+    new = {**cur, **{k: patch[k] for k in ("enabled", "scope", "max_files_per_event", "max_files_per_day") if k in patch}}
+    if isinstance(new.get("scope"), str):
+        new["scope"] = new["scope"].strip().lower() or "selected"
     token = str(patch.get("token") or "").strip()
     if token and token != SECRET_PLACEHOLDER:
         new["token"] = token
     problem = emby_delete_problem(emby_delete_from_raw(new))
     if problem:
         raise ConfigError(problem)
+    if new.get("scope") == "selected":
+        new.pop("scope", None)
     return new
 
 
@@ -410,7 +414,17 @@ class ConfigStore:
             if isinstance(patch.get("webhook"), dict):
                 raw["webhook"] = _merge_webhook(raw.get("webhook"), patch["webhook"])
             if isinstance(patch.get("emby_delete"), dict):
-                raw["emby_delete"] = _merge_emby_delete(raw.get("emby_delete"), patch["emby_delete"])
+                ed_patch = patch["emby_delete"]
+                raw["emby_delete"] = _merge_emby_delete(raw.get("emby_delete"), ed_patch)
+                if isinstance(ed_patch.get("mappings"), list):
+                    chosen = {str(x).strip() for x in ed_patch["mappings"] if str(x).strip()}
+                    for it in raw.get("mappings") or []:
+                        if not isinstance(it, dict):
+                            continue
+                        if str(it.get("name") or "") in chosen:
+                            it["emby_delete"] = True
+                        else:
+                            it.pop("emby_delete", None)
             if isinstance(patch.get("telegram"), dict):
                 raw["telegram"] = _merge_telegram(raw.get("telegram"), patch["telegram"])
             return self._commit(raw)
@@ -503,6 +517,55 @@ class ConfigStore:
                 raise ConfigError(f"未找到 mapping: {name!r}")
             raw["mappings"] = maps
             return self._commit(raw)
+
+    def batch_update_mappings(self, names: list[str], patch: dict[str, Any]) -> tuple[HubConfig, int]:
+        """原子批量更新多个映射的常用开关与策略字段（仅修改 patch 中显式传入的字段）。"""
+        allowed = {"enabled", "emby_delete", "metadata_upload", "subtitles", "metadata", "adopt_existing_strm", "group"}
+        target_names = {str(n or "").strip() for n in names if str(n or "").strip()}
+        if not target_names:
+            raise ConfigError("请至少选择一个映射")
+        if not isinstance(patch, dict) or not patch:
+            raise ConfigError("未指定需要批量修改的字段")
+        unknown = set(patch.keys()) - allowed
+        if unknown:
+            raise ConfigError(f"不支持批量修改的字段: {', '.join(sorted(unknown))}")
+        with self._lock:
+            raw = self.read_raw()
+            updated = 0
+            for it in raw.get("mappings") or []:
+                if not isinstance(it, dict) or str(it.get("name") or "") not in target_names:
+                    continue
+                updated += 1
+                for k, v in patch.items():
+                    if k == "enabled":
+                        if bool(v):
+                            it.pop("enabled", None)
+                        else:
+                            it["enabled"] = False
+                    elif k == "emby_delete":
+                        if bool(v):
+                            it["emby_delete"] = True
+                        else:
+                            it.pop("emby_delete", None)
+                    elif k == "metadata_upload":
+                        if bool(v):
+                            it["metadata_upload"] = True
+                        else:
+                            it.pop("metadata_upload", None)
+                    elif k in ("subtitles", "metadata", "adopt_existing_strm"):
+                        if v is None:
+                            it.pop(k, None)
+                        else:
+                            it[k] = bool(v)
+                    elif k == "group":
+                        gs = str(v or "").strip().lower()
+                        if gs:
+                            it["group"] = gs
+                        else:
+                            it.pop("group", None)
+            if updated == 0:
+                raise ConfigError("未找到匹配的映射")
+            return self._commit(raw), updated
 
     def toggle_mapping(self, name: str, enabled: bool) -> HubConfig:
         with self._lock:

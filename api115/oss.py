@@ -275,11 +275,8 @@ class OssMultipartClient:
         if sock is None:
             return
         try:
+            # 仅设 TCP_NODELAY；严禁手动设 SO_SNDBUF，否则在 Linux 下关闭 tcp_wmem 动态发送窗口自动调优
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
         except OSError:
             pass
 
