@@ -26,6 +26,7 @@ from api115.life import LifeEvent
 from ..core.config import HubConfig
 from ..core.db import (
     connect,
+    emby_active_backup_mapping_ids,
     finish_sync_run,
     fs_ops_cleanup,
     fs_ops_finish,
@@ -358,8 +359,9 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
 
     conn = connect(cfg.db_path, readonly=False)
     all_pending_subs: list[tuple[int, list[tuple[Any, int, Any, Any, int]]]] = []
-    any_emby_enqueued = False
+    has_immediate_emby = False
     flush_all_emby_any = False
+    immediate_mapping_names: set[str] = set()
     applied_merge_ops: list[tuple[int, dict[str, Any]]] = []
     try:
         try:
@@ -409,6 +411,27 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                     op_id,
                                     local_state="skipped_outside",
                                     local_detail={"message": "操作不在已启用 Emby 映射范围内"},
+                                )
+                            continue
+
+                        # 任务结束统一 Emby 刷新信号：无需重复加载全量目录树，直接放行持久化 emby_pending 队列合并提交
+                        if op_kind == "emby_flush":
+                            fs_ops_finish(
+                                conn,
+                                op_id,
+                                local_state="applied",
+                                local_detail={"emby_flush": True},
+                                mappings=sorted(cand_names),
+                            )
+                            summary["applied"] += 1
+                            has_immediate_emby = True
+                            immediate_mapping_names.update(cand_names)
+                            if payload.get("flush_all_emby"):
+                                flush_all_emby_any = True
+                            if logger:
+                                logger(
+                                    f"[hub115-drive] op#{op_id} (emby_flush) 收到任务结束统一推送信号 "
+                                    f"(mappings={','.join(sorted(cand_names))})"
                                 )
                             continue
 
@@ -539,9 +562,11 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                 trigger="panel",
                                 logger=logger,
                             )
-                            any_emby_enqueued = True
-                            if payload.get("flush_all_emby"):
-                                flush_all_emby_any = True
+                            if not payload.get("defer_emby"):
+                                has_immediate_emby = True
+                                immediate_mapping_names.update(touched_names)
+                                if payload.get("flush_all_emby"):
+                                    flush_all_emby_any = True
                             deferred_prune_pairs: list[tuple[str, str]] = []
                             stats_summary: dict[str, Any] = {}
                             for r in reps:
@@ -580,6 +605,12 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                     stats=stats_summary,
                                     api_calls=0,
                                 )
+
+                        # 任务结束批次若因生活事件已先追平树缓存导致 touched_names 为空，仍需放行暂存的 emby_pending
+                        if not payload.get("defer_emby") and payload.get("flush_all_emby"):
+                            has_immediate_emby = True
+                            flush_all_emby_any = True
+                            immediate_mapping_names.update(cand_names)
 
                         # P1-7 大批量合并防洪（无损保留并发外部事件）：
                         # - needs_full=True：区间溢出或无基线，仅置 needs_full=1 交全量对账兜底，绝不推进游标；
@@ -753,15 +784,32 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                 logger=logger,
             )
 
-        # W 与 A 均释放后，用户主动面板/合并操作立即刷新 Emby
-        if any_emby_enqueued and cfg.emby.enabled:
+        # W 与 A 均释放后，非延迟的面板/合并/任务结束操作立即刷新 Emby；
+        # 若另有运行中的备份任务正在写入某个受控映射且本批未显式要求刷新该映射，继续暂留在 emby_pending 等待其结束
+        if has_immediate_emby and cfg.emby.enabled:
+            active_mids = emby_active_backup_mapping_ids(conn)
+            if active_mids and immediate_mapping_names:
+                try:
+                    ph = ",".join("?" for _ in immediate_mapping_names)
+                    imm_rows = conn.execute(
+                        f"SELECT id FROM mappings WHERE name IN ({ph})",
+                        sorted(immediate_mapping_names),
+                    ).fetchall()
+                    active_mids -= {int(r["id"]) for r in imm_rows}
+                except sqlite3.OperationalError:
+                    pass
             emby_q = EmbyQueue(
                 cfg.emby,
                 delay_seconds=cfg.life.emby_delay,
                 max_items=cfg.life.emby_max_items,
                 logger=logger,
             )
-            _, sent, emby_det = emby_q.flush(conn, force=True, single_batch=(not flush_all_emby_any))
+            _, sent, emby_det = emby_q.flush(
+                conn,
+                force=True,
+                single_batch=(not flush_all_emby_any),
+                exclude_mapping_ids=active_mids or None,
+            )
             summary["emby_sent"] = sent
             # 回写合并联动记录的 Emby 刷新条数供前端精准展示
             if applied_merge_ops:

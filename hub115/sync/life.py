@@ -36,6 +36,7 @@ from ..core.db import (
     connect,
     dir_probe_get,
     dir_probe_set,
+    emby_active_backup_mapping_ids,
     emby_count_pending,
     finish_sync_run,
     life_cleanup,
@@ -1322,13 +1323,19 @@ class LifeEngine:
         )
 
     def _flush_emby_stage(self, conn: sqlite3.Connection, rep: LifeTickReport) -> None:
+        exclude_mids = emby_active_backup_mapping_ids(conn)
         emby_q = EmbyQueue(
             self.cfg.emby,
             delay_seconds=self.cfg.life.emby_delay,
             max_items=self.cfg.life.emby_max_items,
             logger=self.logger,
         )
-        ok, sent, detail = emby_q.flush(conn, force=False, single_batch=True)
+        ok, sent, detail = emby_q.flush(
+            conn,
+            force=False,
+            single_batch=True,
+            exclude_mapping_ids=exclude_mids or None,
+        )
         rep.emby_sent = sent
         rep.emby_status = "ok" if ok else f"warn:{detail}"
 

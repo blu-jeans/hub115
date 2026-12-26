@@ -56,8 +56,7 @@ from .telemetry import TransferTelemetry
 from .transfer import StreamingUploader
 
 LogFn = Callable[[str], None]
-_FS_OPS_BATCH_COUNT = 50
-_FS_OPS_FLUSH_INTERVAL = 10.0
+_FS_OPS_BATCH_COUNT = 500  # 仅作超大任务中途防崩落盘检查点（defer_emby=True），任务结束后再统一推一次 Emby
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
 
 
@@ -149,6 +148,7 @@ class RapidEngine:
         self._fs_pending_items: list[dict[str, Any]] = []
         self._fs_file_hits = 0
         self._fs_last_flush = time.monotonic()
+        self._fs_emby_deferred = False
 
         self._conn: Optional[sqlite3.Connection] = None
         self._api: Optional[P115ApiClient] = None
@@ -546,10 +546,7 @@ class RapidEngine:
                 if file_item is not None:
                     self._fs_pending_items.append(file_item)
                     self._fs_file_hits += 1
-                elapsed = time.monotonic() - self._fs_last_flush
-                if self._fs_file_hits >= _FS_OPS_BATCH_COUNT or (
-                    self._fs_pending_items and elapsed >= _FS_OPS_FLUSH_INTERVAL
-                ):
+                if self._fs_file_hits >= _FS_OPS_BATCH_COUNT:
                     should_flush = True
 
         if chain_db:
@@ -561,27 +558,36 @@ class RapidEngine:
                         (hit_v, log_v, self._job_id, r_dir),
                     )
         if should_flush:
-            self._flush_fs_ops()
+            self._flush_fs_ops(defer_emby=True, bump_seq=False)
 
-    def _flush_fs_ops(self) -> None:
-        """串行化刷盘至 fs_ops，确保先取出的批次严格先落库（P1-4）。"""
-        if not self._controlled:
-            return
+    def _flush_fs_ops(
+        self,
+        *,
+        defer_emby: bool = True,
+        flush_all_emby: bool = False,
+        bump_seq: bool = False,
+    ) -> bool:
+        """串行化刷盘至 fs_ops，确保先取出的批次严格先落库（P1-4）；任务中途默认暂缓 Emby 推送，任务结束再统一合并推一次。"""
+        if not self._controlled or self._conn is None:
+            return False
         with self._fs_flush_lock:
             with self._fs_lock:
                 if not self._fs_pending_items:
-                    return
+                    return False
                 batch = list(self._fs_pending_items)
                 self._fs_pending_items.clear()
                 self._fs_file_hits = 0
                 self._fs_last_flush = time.monotonic()
 
-            assert self._conn is not None
-            payload = {
+            payload: dict[str, Any] = {
                 "target_mappings": list(self._target_mappings),
                 "job_id": self._job_id,
                 "items": batch,
             }
+            if defer_emby:
+                payload["defer_emby"] = True
+            if flush_all_emby:
+                payload["flush_all_emby"] = True
             try:
                 with self._db_lock:
                     fs_ops_add(
@@ -593,16 +599,56 @@ class RapidEngine:
                         cloud_detail={"job_id": self._job_id, "count": len(batch)},
                         local_state="queued",
                     )
-                    with transaction(self._conn):
-                        self._conn.execute(
-                            "UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?",
-                            (self._job_id,),
-                        )
+                    if bump_seq:
+                        with transaction(self._conn):
+                            self._conn.execute(
+                                "UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?",
+                                (self._job_id,),
+                            )
+                if defer_emby:
+                    self._fs_emby_deferred = True
+                return True
             except Exception as exc:
                 # 落库失败放回队头，防止整批事件静默丢失
                 with self._fs_lock:
                     self._fs_pending_items = batch + self._fs_pending_items
                 self._log(f"[hub115-rapid] 写入 Emby 联动批次失败（已回退待重试）: {exc}")
+                return False
+
+    def _finalize_fs_ops(self) -> None:
+        """任务状态收敛后（done/paused/cancelled/queued/failed）统一落盘剩余变更并触发一次合并 Emby 刷新。"""
+        if not self._controlled or self._conn is None:
+            return
+        flushed = self._flush_fs_ops(defer_emby=False, flush_all_emby=True, bump_seq=True)
+        if flushed:
+            self._fs_emby_deferred = False
+            return
+        if not self._fs_emby_deferred:
+            return
+        try:
+            with self._db_lock:
+                fs_ops_add(
+                    self._conn,
+                    op="emby_flush",
+                    uid=self._uid,
+                    payload={
+                        "target_mappings": list(self._target_mappings),
+                        "job_id": self._job_id,
+                        "flush_all_emby": True,
+                        "items": [],
+                    },
+                    cloud_state="done",
+                    cloud_detail={"job_id": self._job_id, "emby_flush": True},
+                    local_state="queued",
+                )
+                with transaction(self._conn):
+                    self._conn.execute(
+                        "UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?",
+                        (self._job_id,),
+                    )
+            self._fs_emby_deferred = False
+        except Exception as exc:
+            self._log(f"[hub115-rapid] 写入任务结束 Emby 统一刷新信号失败: {exc}")
 
     def _reconcile_uncertain(
         self,
@@ -2035,10 +2081,10 @@ class RapidEngine:
                 )
                 rapid_job_recount(self._conn, self._job_id, in_tx=True)
 
-            # 同步目录命中计数并先落新建目录事件，再按序发 move / rename 到 fs_ops
+            # 同步目录命中计数并先落新建目录事件，再按序发 move / rename 到 fs_ops（暂缓 Emby 刷新，任务结束后统一推）
             for it, _sf, _dm, _rs in reused_done:
                 self._record_hit_and_enqueue(str(it["rel_dir"] or ""))
-            self._flush_fs_ops()
+            self._flush_fs_ops(defer_emby=True, bump_seq=False)
 
             if self._controlled:
                 if fs_move_items:
@@ -2047,24 +2093,32 @@ class RapidEngine:
                             self._conn,
                             op="move",
                             uid=self._uid,
-                            payload={"target_mappings": list(self._target_mappings), "items": fs_move_items},
+                            payload={
+                                "target_mappings": list(self._target_mappings),
+                                "job_id": self._job_id,
+                                "defer_emby": True,
+                                "items": fs_move_items,
+                            },
                             cloud_state="done",
                             local_state="queued",
                         )
-                        with transaction(self._conn):
-                            self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
+                    self._fs_emby_deferred = True
                 if fs_rename_items:
                     with self._db_lock:
                         fs_ops_add(
                             self._conn,
                             op="rename",
                             uid=self._uid,
-                            payload={"target_mappings": list(self._target_mappings), "items": fs_rename_items},
+                            payload={
+                                "target_mappings": list(self._target_mappings),
+                                "job_id": self._job_id,
+                                "defer_emby": True,
+                                "items": fs_rename_items,
+                            },
                             cloud_state="done",
                             local_state="queued",
                         )
-                        with transaction(self._conn):
-                            self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
+                    self._fs_emby_deferred = True
 
         self._save_sync_stats()
         self._log(
@@ -2294,9 +2348,10 @@ class RapidEngine:
                     )
             self._sync_stats["pruned_dirs"] = len(deleted_dir_items)
 
-        # 写入 fs_ops(op='delete') 实时清理本地 STRM 并通知 Emby
+        # 写入 fs_ops(op='delete') 清理本地 STRM（先落已上传批次保持时序，并暂缓至任务结束后统一推 Emby）
         all_del_fs = deleted_file_items + deleted_dir_items
         if self._controlled and all_del_fs:
+            self._flush_fs_ops(defer_emby=True, bump_seq=False)
             with self._db_lock:
                 fs_ops_add(
                     self._conn,
@@ -2306,14 +2361,14 @@ class RapidEngine:
                         "target_mappings": list(self._target_mappings),
                         "confirm_local": max(len(deleted_file_items), len(all_del_fs)),
                         "job_id": self._job_id,
+                        "defer_emby": True,
                         "items": all_del_fs,
                     },
                     cloud_state="done",
                     cloud_detail={"job_id": self._job_id, "files": len(deleted_file_items), "dirs": len(deleted_dir_items)},
                     local_state="queued",
                 )
-                with transaction(self._conn):
-                    self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
+            self._fs_emby_deferred = True
 
         self._save_sync_stats()
         if deleted_file_items or deleted_dir_items:
@@ -2927,8 +2982,6 @@ class RapidEngine:
                 self._upload_pool.shutdown(wait=True)
                 self._upload_pool = None
 
-            self._flush_fs_ops()
-
             ctrl_end = self._read_control()
             now_end = int(time.time())
             with self._db_lock:
@@ -3118,6 +3171,10 @@ class RapidEngine:
             hb_stop.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)
+            try:
+                self._finalize_fs_ops()
+            except Exception:
+                pass
             if prev_sigterm is not None:
                 try:
                     signal.signal(signal.SIGTERM, prev_sigterm)

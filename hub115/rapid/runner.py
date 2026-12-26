@@ -284,6 +284,31 @@ class RapidRunner:
                 if ln:
                     self._log(ln)
             rc = int(proc.wait())
+            return rc
+        except Exception as exc:
+            self._log(f"[hub115-rapid-runner] 运行任务 #{job_id} 子进程异常: {exc}")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=4.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            return 1
+        finally:
+            done_ev.set()
+            if watcher is not None:
+                watcher.join(timeout=2.0)
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            # 先收敛任务终态，再唤醒 drive-apply 统一推送 Emby（杜绝异常退出时仍被判定为运行中而延迟推送）
+            self._reconcile_after_exit(cfg, job_id, rc)
             if self._on_fs_ops is not None:
                 try:
                     self._on_fs_ops()
@@ -314,30 +339,6 @@ class RapidRunner:
                                 self._on_target_changed(str(jd["dst_cid"]))
                 except Exception:
                     pass
-            return rc
-        except Exception as exc:
-            self._log(f"[hub115-rapid-runner] 运行任务 #{job_id} 子进程异常: {exc}")
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=4.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-            return 1
-        finally:
-            done_ev.set()
-            if watcher is not None:
-                watcher.join(timeout=2.0)
-            if proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-            self._reconcile_after_exit(cfg, job_id, rc)
             with self._lock:
                 self._proc = None
                 self._active_job_id = None

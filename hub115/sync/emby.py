@@ -192,12 +192,17 @@ class EmbyQueue:
         force: bool = False,
         now_ts: Optional[int] = None,
         single_batch: bool = False,
+        exclude_mapping_ids: Optional[set[int]] = None,
     ) -> tuple[bool, int, str]:
         if not self.cfg.enabled:
             return True, 0, "disabled"
         pending = emby_list_pending(conn)
         if not pending:
             return True, 0, "empty"
+        if exclude_mapping_ids:
+            pending = [r for r in pending if r.get("mapping_id") not in exclude_mapping_ids]
+            if not pending:
+                return True, 0, "deferred_by_job"
 
         now = int(time.time()) if now_ts is None else int(now_ts)
         if not force:

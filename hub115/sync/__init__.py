@@ -23,7 +23,7 @@ from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from api115 import BatchFatalError, BudgetExceededError
+from api115 import BatchFatalError, BudgetExceededError, parse_115_target
 
 from ..core.config import ConfigError, HubConfig, MappingCfg
 from ..core.db import (
@@ -585,9 +585,13 @@ def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: 
     if db_m is not None and db_m.life_flag in ("cache_stale", "held"):
         return False
     expected_cid = db_m.cloud_cid if db_m is not None else ""
+    cfg_cid, _ = parse_115_target(mcfg.cloud, min_cid_digits=1, allow_slash_path=True)
+    if cfg_cid and expected_cid and cfg_cid != expected_cid:
+        return False
+    eff_cid = expected_cid or cfg_cid
     meta = peek_tree_cache_meta(cfg, mcfg.name)
     if meta is not None and meta.get("scan_cid"):
-        if not expected_cid or meta["scan_cid"] == expected_cid:
+        if not eff_cid or meta["scan_cid"] == eff_cid:
             return True
     if cfg.safety.naming_mode == "portable" and not tree_cache_naming_mismatched(cfg, mcfg.name) and db_m is not None and db_m.cloud_cid:
         row = conn.execute("SELECT 1 FROM master_files WHERE mapping_id = ? LIMIT 1", (db_m.id,)).fetchone()

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,10 @@ from ..core.naming import normalize_sha1, split_stem_ext
 
 LogFn = Callable[[str], None]
 _SAFE_CACHE_NAME_RE = re.compile(r"[^0-9A-Za-z._-]+")
+_PURE_ASCII_CACHE_NAME_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,119}$")
+_WIN_RESERVED_CACHE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
 
 
 class MappingAbortError(RuntimeError):
@@ -620,13 +625,85 @@ def relist_dir_payload(api: P115ApiClient, dir_cid: str) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 本地目录树持久化缓存（参考 gd_strm_sync）
 
-def tree_cache_path(cfg: HubConfig, mapping_name: str) -> Path:
+def _legacy_tree_cache_path(cfg: HubConfig, mapping_name: str) -> Path:
     safe = _SAFE_CACHE_NAME_RE.sub("_", str(mapping_name or "default").strip()) or "default"
     return cfg.db_path.parent / "tree_cache" / f"{safe}.json.gz"
 
 
-def tree_cache_mtime(cfg: HubConfig, mapping_name: str) -> Optional[float]:
+def tree_cache_path(cfg: HubConfig, mapping_name: str) -> Path:
+    """生成映射目录树缓存路径：纯安全 ASCII 沿用 <name>.json.gz，含中文/特殊字符附加 SHA-256 短哈希杜绝同名碰撞。"""
+    raw = str(mapping_name or "").strip()
+    if not raw:
+        return cfg.db_path.parent / "tree_cache" / "default.json.gz"
+    if (
+        _PURE_ASCII_CACHE_NAME_RE.match(raw)
+        and ".." not in raw
+        and raw.lower().split(".", 1)[0] not in _WIN_RESERVED_CACHE_NAMES
+    ):
+        return cfg.db_path.parent / "tree_cache" / f"{raw}.json.gz"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    stem = _SAFE_CACHE_NAME_RE.sub("_", raw).strip("._-")[:40]
+    fname = f"{stem}__{digest}.json.gz" if stem else f"m__{digest}.json.gz"
+    return cfg.db_path.parent / "tree_cache" / fname
+
+
+def _extract_cache_head_str(head: str, key: str) -> str:
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*"((?:\\.|[^"\\])*)"', head)
+    if not m:
+        return ""
+    try:
+        return str(json.loads('"' + m.group(1) + '"'))
+    except Exception:
+        return m.group(1)
+
+
+def _cache_head_matches_mapping(head: str, mapping_name: str, *, require_present: bool = False) -> bool:
+    cached = _extract_cache_head_str(head, "mapping").strip()
+    if not cached:
+        return not require_present
+    return cached == str(mapping_name or "").strip()
+
+
+def _resolve_tree_cache_read_path(cfg: HubConfig, mapping_name: str) -> Optional[Path]:
+    """优先读取规范缓存路径；缺失时仅当旧版兼容路径（如历史中文映射 _.json.gz）头部 mapping 确属本映射才平滑复用。"""
     p = tree_cache_path(cfg, mapping_name)
+    if p.is_file():
+        return p
+    legacy_p = _legacy_tree_cache_path(cfg, mapping_name)
+    if legacy_p == p or not legacy_p.is_file():
+        return None
+    try:
+        with gzip.open(legacy_p, "rt", encoding="utf-8") as gz:
+            head = gz.read(2048)
+        if _cache_head_matches_mapping(head, mapping_name, require_present=True):
+            return legacy_p
+    except Exception:
+        pass
+    return None
+
+
+def delete_tree_cache(cfg: HubConfig, mapping_name: str) -> None:
+    """删除指定映射自身的目录树缓存文件（仅在旧版兼容文件确属该映射时才联动清理，绝不误删其他映射）。"""
+    p = tree_cache_path(cfg, mapping_name)
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+    legacy_p = _legacy_tree_cache_path(cfg, mapping_name)
+    if legacy_p != p and legacy_p.is_file():
+        try:
+            with gzip.open(legacy_p, "rt", encoding="utf-8") as gz:
+                head = gz.read(2048)
+            if _cache_head_matches_mapping(head, mapping_name, require_present=True):
+                legacy_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def tree_cache_mtime(cfg: HubConfig, mapping_name: str) -> Optional[float]:
+    p = _resolve_tree_cache_read_path(cfg, mapping_name)
+    if p is None:
+        return None
     try:
         return p.stat().st_mtime
     except OSError:
@@ -643,17 +720,23 @@ def _uid_matches_cache(cached_uid: str, expected_uid: str) -> bool:
 
 def prune_cached_meta(cfg: HubConfig, mapping_cfg: MappingCfg, *, logger: Optional[LogFn] = None) -> None:
     """保留旧缓存（--no-subs）时，仍把已不再同步的元数据从清单里去掉，避免重新开启后读回过期条目。"""
-    p = tree_cache_path(cfg, mapping_cfg.name)
+    src_p = _resolve_tree_cache_read_path(cfg, mapping_cfg.name)
+    if src_p is None:
+        return
+    dst_p = tree_cache_path(cfg, mapping_cfg.name)
     exts = cfg.metadata_exts(mapping_cfg)
     try:
-        with gzip.open(p, "rt", encoding="utf-8") as gz:
+        with gzip.open(src_p, "rt", encoding="utf-8") as gz:
             raw = json.load(gz)
+        cached_map = str(raw.get("mapping") or "").strip() if isinstance(raw, dict) else ""
+        if cached_map and cached_map != mapping_cfg.name:
+            return
         raw["meta_exts"] = [x for x in raw.get("meta_exts") or [] if x in exts]
         raw["meta_files"] = [f for f in raw.get("meta_files") or [] if f[7] in exts]
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
         with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as gz:
             json.dump(raw, gz, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, p)
+        os.replace(tmp, dst_p)
     except Exception as exc:
         if logger:
             logger(f"[hub115-cache] 清理元数据清单失败 ({mapping_cfg.name}): {exc}")
@@ -666,21 +749,21 @@ def peek_tree_cache_meta(
     expected_uid: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """快速读取 tree_cache 头部元信息（v/uid/snapshot_at/fetched_at/life_cursor/scan_cid），用于首次开启 life 零成本判断锚定模式。"""
-    p = tree_cache_path(cfg, mapping_name)
-    if not p.is_file():
+    p = _resolve_tree_cache_read_path(cfg, mapping_name)
+    if p is None:
         return None
     try:
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             head = gz.read(2048)
         m_v = re.search(r'"v"\s*:\s*(\d+)', head)
-        m_uid = re.search(r'"uid"\s*:\s*"([^"]*)"', head)
         m_fa = re.search(r'"fetched_at"\s*:\s*(\d+)', head)
         m_sa = re.search(r'"snapshot_at"\s*:\s*(\d+)', head)
         m_lc = re.search(r'"life_cursor"\s*:\s*(\d+)', head)
-        m_cid = re.search(r'"scan_cid"\s*:\s*"([^"]+)"', head)
         if not m_v:
             return None
-        cached_uid = m_uid.group(1) if m_uid else ""
+        if not _cache_head_matches_mapping(head, mapping_name):
+            return None
+        cached_uid = _extract_cache_head_str(head, "uid").strip()
         eff_uid = _peek_cookie_uid(cfg.account.cookie_path) if expected_uid is None else str(expected_uid or "").strip()
         if not _uid_matches_cache(cached_uid, eff_uid):
             return None
@@ -688,17 +771,17 @@ def peek_tree_cache_meta(
         fa = int(m_fa.group(1)) if m_fa else int(p.stat().st_mtime)
         sa = int(m_sa.group(1)) if m_sa else max(0, fa - 3600)
         lc = int(m_lc.group(1)) if m_lc else 0
-        m_nm = re.search(r'"naming_mode"\s*:\s*"([^"]*)"', head)
-        cached_nm = (m_nm.group(1).strip().lower() if m_nm else "") or "portable"
+        cached_nm = _extract_cache_head_str(head, "naming_mode").strip().lower() or "portable"
         if cached_nm != cfg.safety.naming_mode:
             return None
         return {
             "v": v,
             "uid": cached_uid,
+            "mapping": _extract_cache_head_str(head, "mapping").strip(),
             "fetched_at": fa,
             "snapshot_at": sa,
             "life_cursor": lc,
-            "scan_cid": m_cid.group(1) if m_cid else "",
+            "scan_cid": _extract_cache_head_str(head, "scan_cid").strip(),
             "naming_mode": cached_nm,
         }
     except Exception:
@@ -712,16 +795,17 @@ def tree_cache_uid_mismatched(
     expected_uid: Optional[str] = None,
 ) -> bool:
     """判断本地 tree_cache 是否存在且属于不同账号 UID（换号时禁止回退旧 SQLite 重建）。"""
-    p = tree_cache_path(cfg, mapping_name)
-    if not p.is_file():
+    p = _resolve_tree_cache_read_path(cfg, mapping_name)
+    if p is None:
         return False
     try:
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             head = gz.read(2048)
         if not re.search(r'"v"\s*:\s*(\d+)', head):
             return False
-        m_uid = re.search(r'"uid"\s*:\s*"([^"]*)"', head)
-        cached_uid = m_uid.group(1) if m_uid else ""
+        if not _cache_head_matches_mapping(head, mapping_name):
+            return False
+        cached_uid = _extract_cache_head_str(head, "uid").strip()
         eff_uid = _peek_cookie_uid(cfg.account.cookie_path) if expected_uid is None else str(expected_uid or "").strip()
         return not _uid_matches_cache(cached_uid, eff_uid)
     except Exception:
@@ -776,6 +860,16 @@ def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn]
         with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as gz:
             json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, p)
+        # 若历史旧版兼容文件（如中文映射 _.json.gz）确属本映射，迁移写新路径后顺手清理旧副本
+        legacy_p = _legacy_tree_cache_path(cfg, tree.mapping.name)
+        if legacy_p != p and legacy_p.is_file():
+            try:
+                with gzip.open(legacy_p, "rt", encoding="utf-8") as gz:
+                    head = gz.read(2048)
+                if _cache_head_matches_mapping(head, tree.mapping.name, require_present=True):
+                    legacy_p.unlink(missing_ok=True)
+            except Exception:
+                pass
         return True
     except OSError as exc:
         if logger:
@@ -792,14 +886,21 @@ def load_tree_cache(
     include_subtitles: Optional[bool] = None,
     logger: Optional[LogFn] = None,
 ) -> Optional[tuple[RemoteTree, int]]:
-    """读取 data/tree_cache/<mapping>.json.gz（兼容 v1 与 v2，校验账号 uid）；命中返回 (RemoteTree, fetched_at_ts)。"""
-    p = tree_cache_path(cfg, mapping_cfg.name)
-    if not p.is_file():
+    """读取 data/tree_cache/<mapping>.json.gz（兼容 v1 与 v2，校验归属映射与账号 uid）；命中返回 (RemoteTree, fetched_at_ts)。"""
+    p = _resolve_tree_cache_read_path(cfg, mapping_cfg.name)
+    if p is None:
         return None
     try:
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             raw = json.load(gz)
         if not isinstance(raw, dict) or raw.get("v") not in (1, 2):
+            return None
+        cached_mapping = str(raw.get("mapping") or "").strip()
+        if cached_mapping and cached_mapping != mapping_cfg.name:
+            if logger:
+                logger(
+                    f"[hub115-cache] 缓存归属映射不匹配 ({cached_mapping} != {mapping_cfg.name})，忽略旧缓存"
+                )
             return None
         ver = int(raw.get("v"))
         cached_uid = str(raw.get("uid") or "").strip()
@@ -812,6 +913,13 @@ def load_tree_cache(
         if not scan_cid:
             return None
         if expected_cid and str(expected_cid).strip() != scan_cid:
+            return None
+        cfg_cid, _ = parse_115_target(mapping_cfg.cloud, min_cid_digits=1, allow_slash_path=True)
+        if cfg_cid and cfg_cid != scan_cid:
+            if logger:
+                logger(
+                    f"[hub115-cache] 缓存 scan_cid ({scan_cid}) 与配置目标 CID ({cfg_cid}) 不一致，忽略旧缓存 ({mapping_cfg.name})"
+                )
             return None
         cached_nm = str(raw.get("naming_mode") or "").strip().lower() or "portable"
         if cached_nm != cfg.safety.naming_mode:
@@ -904,16 +1012,18 @@ def load_tree_cache(
 
 def tree_cache_naming_mismatched(cfg: HubConfig, mapping_name: str) -> bool:
     """判断本地 tree_cache 是否存在且 naming_mode 与当前配置不匹配（缺失字段按 portable 计）。"""
-    p = tree_cache_path(cfg, mapping_name)
-    if not p.is_file():
+    p = _resolve_tree_cache_read_path(cfg, mapping_name)
+    if p is None:
         return False
     try:
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             head = gz.read(2048)
         if not re.search(r'"v"\s*:\s*(\d+)', head):
             return False
-        m_nm = re.search(r'"naming_mode"\s*:\s*"([^"]*)"', head)
-        return ((m_nm.group(1).strip().lower() if m_nm else "") or "portable") != cfg.safety.naming_mode
+        if not _cache_head_matches_mapping(head, mapping_name):
+            return False
+        cached_nm = _extract_cache_head_str(head, "naming_mode").strip().lower() or "portable"
+        return cached_nm != cfg.safety.naming_mode
     except Exception:
         return False
 
@@ -1059,6 +1169,7 @@ __all__ = [
     "load_subtree_payload",
     "relist_dir_payload",
     "tree_cache_path",
+    "delete_tree_cache",
     "tree_cache_mtime",
     "peek_tree_cache_meta",
     "tree_cache_uid_mismatched",

@@ -2067,6 +2067,57 @@ def emby_count_pending(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def emby_active_backup_mapping_ids(
+    conn: sqlite3.Connection,
+    *,
+    stale_seconds: int = 90,
+) -> set[int]:
+    """返回当前运行中且写入主账号受控 115 目录的备份/秒传任务所涉及的 mapping_id 集合。"""
+    try:
+        rows = conn.execute(
+            "SELECT heartbeat_at, target_mappings, options_json FROM rapid_jobs "
+            "WHERE state IN ('scanning', 'running', 'waiting_sync') AND target_mappings != ''"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    if not rows:
+        return set()
+    now = int(time.time())
+    max_stale = max(30, int(stale_seconds))
+    names: set[str] = set()
+    for r in rows:
+        hb = int(r["heartbeat_at"] or 0)
+        if hb > 0 and (now - hb) > max_stale:
+            continue
+        opts_raw = r["options_json"]
+        if isinstance(opts_raw, str) and opts_raw.strip():
+            try:
+                opts = json.loads(opts_raw)
+                if isinstance(opts, dict):
+                    dst_ep = opts.get("dst_endpoint")
+                    if isinstance(dst_ep, dict):
+                        dk = str(dst_ep.get("kind") or "115").strip().lower()
+                        if dk != "115" or int(dst_ep.get("account_id") or 0) != 0:
+                            continue
+            except Exception:
+                pass
+        for nm in str(r["target_mappings"] or "").split(","):
+            nm_s = nm.strip()
+            if nm_s:
+                names.add(nm_s)
+    if not names:
+        return set()
+    try:
+        ph = ",".join("?" for _ in names)
+        mrows = conn.execute(
+            f"SELECT id FROM mappings WHERE name IN ({ph})",
+            sorted(names),
+        ).fetchall()
+        return {int(mr["id"]) for mr in mrows}
+    except sqlite3.OperationalError:
+        return set()
+
+
 def lookup_master_owners(
     conn: sqlite3.Connection,
     *,
@@ -2270,6 +2321,7 @@ __all__ = [
     "emby_list_pending",
     "emby_delete_paths",
     "emby_count_pending",
+    "emby_active_backup_mapping_ids",
     "lookup_master_owners",
     "fs_ops_add",
     "fs_ops_get",

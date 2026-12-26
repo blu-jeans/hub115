@@ -4,6 +4,28 @@
 
 ---
 
+## [v0.12.5] - 2026-12-26
+
+### 核心亮点：修复中文/非 ASCII 唯一名称映射目录树缓存碰撞串库缺陷、备份与秒传任务结束后统一合并推送 Emby 刷新
+
+### 修复 (Fixed)
+
+- **彻底修复纯中文或非 ASCII 唯一名称映射目录树缓存碰撞导致第 2 个映射错误生成第 1 个库内容的问题（`hub115/sync/{remote,__init__}.py`、`web/server.py`、`web/static/index.html`）**：
+  - `tree_cache_path()` 原先将非英文字符统一替换为 `_`，导致多个纯中文唯一名称映射（如 `华语剧` 与 `电影测试`）共用同一个 `_.json.gz` 缓存文件。现改为纯安全 ASCII 名称继续沿用 `<name>.json.gz`（现有缓存零失效），含中文/空格/特殊字符的映射名自动附加 16 位 SHA-256 哈希实现严格隔离，并对历史单中文映射缓存提供基于头部 `mapping` 校验的平滑迁移兼容。
+  - `load_tree_cache()`、`peek_tree_cache_meta()`、`tree_cache_mtime()`、`tree_cache_uid_mismatched()`、`tree_cache_naming_mismatched()` 与 `prune_cached_meta()` 全部补齐 `mapping` 归属与显式 `scan_cid` 一致性校验，彻底杜绝跨映射误命中。
+  - 编辑映射修改云端目标目录时自动失效旧目录树缓存；删除映射时同步清理该映射自身的目录树缓存与 SQLite `mappings` / `emby_pending` 残留索引，避免删除重建同名映射时读回旧目录记录；面板唯一名称提示调整为「唯一名称（推荐英文/数字，支持中文）」。
+
+### 优化 (Improved)
+
+- **备份 / 秒传任务结束后统一合并推送一次 Emby 刷新，消除任务运行期间每 8–10 秒反复刷屏（`hub115/rapid/{engine,runner}.py`、`backup/transfer_engine.py`、`drive/linkage.py`、`sync/{emby,life}.py`、`core/db.py`）**：
+  - `RapidEngine` 与 `UniversalTransferEngine` 移除运行期间每 8–10 秒 / 每 30–50 文件自动唤醒 `drive-apply` 推 Emby 的逻辑；仅在大任务累计 500 文件时做防崩检查点落盘（带 `defer_emby=True` 暂缓推 Emby），镜像复用（`move`/`rename`）与镜像清理（`delete`）同步暂缓并保持先上传后删除的严格时序。
+  - 任务状态收敛（完成 / 暂停 / 终止 / 配额与风控冷却 / 异常退出）后，在 `finally` 统一落盘剩余变更并下发 `flush_all_emby=True`（或轻量 `emby_flush` 信号），`RapidRunner` 先收敛终态再唤醒 `drive-apply`，实现单次合并去重推送 Emby；普通云盘面板手动操作仍保持即时刷新。
+  - `core/db.py` 新增基于运行态与 90 秒心跳防死锁的 `emby_active_backup_mapping_ids()`，`EmbyQueue.flush()` 新增 `exclude_mapping_ids` 支持；并发运行的 115 生活事件同步继续正常消费事件（防大任务触发洪峰），但暂不中途抢推正在被备份任务写入的媒体库，其余空闲库保持实时推送。
+
+> **兼容性**：零 SQLite Schema 变更（保持 `v10`），纯 ASCII 映射缓存文件零失效，历史单个中文映射旧缓存平滑自动迁移。
+
+---
+
 ## [v0.12.4] - 2026-12-25
 
 ### 核心亮点：115 双长连接满速下载与全库 Linux TCP 窗口调优（提速 13×）、全存储互通复制/移动/下载与 Directory Opus 双栏一键直传、Emby 删片全局范围与日志独立分页、离线 500 行自动分批提交、OSS 409 恢复（PR #50）与 Life 瞬时抖动防误报（PR #51）

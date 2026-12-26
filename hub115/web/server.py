@@ -113,7 +113,7 @@ from ..rapid import (
     tasks_items_page,
 )
 from ..sync.life import LifeEngine, get_life_status_snapshot
-from ..sync.remote import tree_cache_mtime
+from ..sync.remote import delete_tree_cache, tree_cache_mtime
 from ..tidy import TidyError, TidyRunner, tidy_jobs_overview
 from ..tidy import endpoints as tidy_ep
 from ..tidy import reidentify as tidy_reid
@@ -5055,8 +5055,13 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 orig_name = body.get("original_name") or None
                 mp_in = dict(body.get("mapping") or {})
                 prev_enabled = {m.name for m in app.cfg.mappings if m.enabled}
+                prev_cloud = next((m.cloud for m in app.cfg.mappings if orig_name and m.name == orig_name), None)
                 cfg = app.store.upsert_mapping(orig_name, mp_in)
                 app.reload_cfg(cfg)
+                if orig_name and prev_cloud is not None:
+                    new_cloud = next((m.cloud for m in cfg.mappings if m.name == orig_name), prev_cloud)
+                    if str(new_cloud).strip() != str(prev_cloud).strip():
+                        delete_tree_cache(cfg, orig_name)
                 new_enabled = {m.name for m in cfg.mappings if m.enabled}
                 if cfg.life.enabled and (new_enabled - prev_enabled) and cfg.db_path.is_file():
                     conn_lf = connect(cfg.db_path, readonly=False)
@@ -5066,8 +5071,33 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         conn_lf.close()
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
             elif path == "/api/mappings/delete":
-                cfg = app.store.delete_mapping(str(body.get("name") or ""))
+                del_name = str(body.get("name") or "").strip()
+                cfg = app.store.delete_mapping(del_name)
                 app.reload_cfg(cfg)
+                delete_tree_cache(cfg, del_name)
+                if del_name and cfg.db_path.is_file() and not app.tasks.busy:
+                    try:
+                        from ..core.locks import WriteLockBusyError, hub_write_lock
+
+                        with hub_write_lock(cfg, wait_seconds=2.0):
+                            conn_dm = connect(cfg.db_path, readonly=False)
+                            try:
+                                row_dm = conn_dm.execute(
+                                    "SELECT id FROM mappings WHERE name = ?",
+                                    (del_name,),
+                                ).fetchone()
+                                if row_dm is not None:
+                                    mid_del = int(row_dm["id"])
+                                    with transaction(conn_dm):
+                                        conn_dm.execute("DELETE FROM emby_pending WHERE mapping_id = ?", (mid_del,))
+                                        conn_dm.execute("DELETE FROM mappings WHERE id = ?", (mid_del,))
+                                    app._invalidate_summary()
+                            finally:
+                                conn_dm.close()
+                    except WriteLockBusyError:
+                        pass
+                    except Exception as exc_dm:
+                        app.log.warning("[hub115-web] 清理已删映射索引失败 (%s): %s", del_name, exc_dm)
                 self._json(200, {"ok": True})
             elif path == "/api/mappings/toggle":
                 m_name = str(body.get("name") or "")
