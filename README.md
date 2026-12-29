@@ -2,138 +2,134 @@
 
 # hub115
 
-**直连网盘官方 API · 100% 纯 Python 标准库的开源多云管理、备份与 Emby 302 播放全栈中枢（现已原生支持 115 与 Google Drive，可扩展更多网盘）**
+**直连网盘官方 API · 100% 纯 Python 标准库的开源多云管理、防封备份与 Emby 302 播放全栈中枢**
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#原生-python-部署无-docker)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981)](#核心亮点)
-[![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
-[![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Release-v0.12.12-2563EB?style=flat-square)](https://github.com/blu-jeans/hub115/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#原生-python-部署无-docker)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981?style=flat-square)](#核心特性与界面预览)
+[![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
+[![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1?style=flat-square)](LICENSE)
 
-[官网简介页](https://blu-jeans.github.io/hub115/) · [版本更新日志](CHANGELOG.md) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [多云文件与 800GB 防封备份](#多云文件面板与-gd--115-防封备份计划) · [115 生活事件实时增量](#115-生活事件实时增量与全量兜底) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
+[🌐 在线展示官网](https://blu-jeans.github.io/hub115/) · [✨ 功能与截图](#核心特性与界面预览) · [🚀 一分钟部署](#一分钟-docker-开箱即用推荐) · [📊 实测性能](#实测性能与架构) · [📦 更新日志](CHANGELOG.md) · [🧭 架构速查](docs/ARCHITECTURE.md) · [🧩 api115 SDK](api115/README.md)
+
+<br>
+
+<img src="docs/images/drive-dual.png" alt="hub115 多云双栏文件面板" width="100%" />
 
 </div>
 
----
-
-> ### 开源宣言 · 永远免费 · 社区共建
->
-> **本工具遵循 MIT 协议，永远开源免费**——无任何闭源组件、授权限制或收费墙，任何人都可以自由部署、二次开发与自定义改造。
->
-> 诚挚欢迎各位开发者与影音玩家提交性能优化、客户端适配或新功能 PR，一起把这套开源零依赖的 115 媒体中枢打磨得越来越完善。**在 AI 时代的今天，把最繁琐复杂的底层协议与工程细节交给 AI 去攻克，让人的创意无限激发，把宝贵的时间真正还给光影与媒体本身。**
+> **开源宣言 · MIT 协议 · 永远免费**：无任何闭源组件、授权墙或商业限制，欢迎自由部署、二次开发与提交 PR。把繁琐的底层协议与工程细节交给代码与 AI，把时间真正还给光影与媒体本身。
 
 ---
 
-## 为什么选择 hub115？（零挂载原生直连架构）
+## 为什么选择 hub115？
 
-`hub115` 将 **115 + Google Drive 多标签云盘文件面板、115 云端媒体智能整理（离线元数据四层沉淀）与已整理目录跨库合并自动洗版、官方 MediaInfo CLI 洗版探测与跨云双栏对比、全能多存储防封备份计划（GD ↔ 115 ↔ 本机 · 秒传优先 + OSS 流式分片 + 24h 800 GB 硬熔断）、115 生活事件实时增量同步、去路径化 SHA-1 STRM 生成、Emby 海报墙、大号冷库隔离 302 负载均衡与 fMP4 1.5s 秒扫** 浓缩进一个 **~45 MiB 内存、零 pip 第三方依赖** 的轻量容器，**无需任何 FUSE 网盘挂载、闭源客户端或多套拼接脚本**，装完即用。
+无需任何 FUSE 网盘挂载、闭源客户端或多套拼接脚本——`hub115` 以 **0 第三方 pip 依赖、~45 MiB 常驻内存** 的单容器，将 **多云双栏文件管理（115 / Google Drive / 本机 / SMB / SFTP）、防封互备计划、115 云端智能整理与洗版、生活事件实时增量 STRM、Emby 海报墙、大号冷库隔离 302 秒播、fMP4 1.5s 秒扫、跨机加密配置迁移与面板一键在线更新** 全部原生融合，开箱即用。
+
+- **无 Emby 机器也能单独使用**：只挂 `./config` 即可启动（仅 ~25 MiB），立刻拥有桌面级多云文件面板与防封备份中心；
+- **日后接入 Emby 零重装**：在网页填入 Emby 地址与 API Key 后，`:8097` 播放反代与 `:8098` MediaInfo 网关 2 秒内自动热拉起。
+
+---
+
+## 核心特性与界面预览
+
+### 1. 桌面级多云双栏文件面板 · 虚拟滚动 · 筛选 · 星标 · 本地海报墙
+
+统一管理 **115 主/副账号、Google Drive（独立 HTTP/SOCKS5 代理 + OAuth PKCE / `rclone.conf` 导入）与本机 / SMB / SFTP 挂载**：
+- **双栏差异对比 & 10 标签页**：垂直 / 水平双栏独立标签、目录差异高亮、一键跨盘直传与导航锁，表头自由拖拽列宽；
+- **万级目录丝滑滚动**：默认固定视口虚拟滚动 + 一键切分页，Emby 大库直读本地 SQLite 0ms 秒开，静态归档支持设 `0` 永久落盘缓存；统一自然排序与简体中文拼音序，后台子树预热原地补全文件夹大小**不跳序防误点**；
+- **星标文件 · 官方同款筛选 · 回收站**：内置账号级「星标文件」独立视图与多视图一键星标（`S` 快捷键）、7 大官方分类 + 自定义后缀递归筛选（`Shift+F`）、带 6 位本地安全密码的 115 回收站与离线下载/分享转存；
+- **0-API 本地 2:3 影视海报墙**：网格视图直读本地落盘海报（零 115 API 消耗），同时提供 GD 与挂载盘图片缩略图懒加载代理。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/drive-dual.png" alt="多云双栏文件管理与差异对比" /></td>
+    <td width="50%"><img src="docs/images/drive-poster.png" alt="网格视图 0-API 本地影视海报墙" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>多云双栏管理</b> · 115 / GD / 本地挂载并排对比 · 虚拟滚动 · 星标与筛选</sub></td>
+    <td align="center"><sub><b>0-API 本地海报墙</b> · 网格 2:3 海报墙直读 · 星标角标 · 实时递归大小</sub></td>
+  </tr>
+</table>
+
+---
+
+### 2. 115 生活事件实时增量 · Emby 16:9 媒体库墙 · 精准局部扫描
+
+- **分钟级实时增量 + 夜间全量兜底**：纯标准库接入 115 生活事件（App / Web / 自动双通道），严格只监控已启用 Emby 目录（外部目录 0 内存剔除 + 24h 负缓存），增删改移自动同步本地 STRM，**零影响 302 播放延迟**；
+- **极速 STRM 写盘 & 实时进度**：本地压缩目录树缓存 + 8 线程并行扫盘 + Linux `dir_fd` 多进程写盘 + SQLite 差量更新；元数据与外挂字幕下载具备 SSE 实时进度卡与防风控暂停感知；
+- **Emby 精准局部扫描（永不扫全库）**：按变更目录分批提交 `/Library/Media/Updated`（内置空目录祖先回退与父目录自动折叠），旧 STRM 原地升级为去路径 SHA-1 格式精确保留原 `mtime`，Emby 零全库重扫。
+
+<img src="docs/images/sync-wall.png" alt="STRM 同步与 Emby 16:9 媒体库海报墙" width="100%" />
+
+---
+
+### 3. 全能多存储防封备份计划（800 GB 硬熔断）& 全屏系统任务中心
+
+- **全存储矩阵互备**：支持 **`Google Drive ↔ 115 ↔ 本机 / SMB / SFTP`** 自由组合，4 步可视化向导、完整正则/通配符过滤与在线测试器、Cron / 间隔定时调度与安全镜像清理守卫；
+- **秒传优先 + 流式 OSS 分片 + 800 GB 防封硬熔断**：目标为 115 时自动走 4.0 纯秒传优先（0 实体配额消耗）+ 零本地临时大盘的流式阿里云 OSS 分片兜底（长连接劣化自动轮换、实测 80~120+ MB/s），配合 **滚动 24h 750 GB 硬熔断**（触顶自动挂起到点续传，彻底规避 115 超 800 GB 封禁上传 5 天）；
+- **全屏系统任务中心**：5 色 KPI 卡片 + 源端读取 / 目标写入双轨实时速率进度条 + 并发/分片/限速运行中热调 + 毫秒级取消中断。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/backup-plan.png" alt="多存储防封备份计划与 24h 配额仪表" /></td>
+    <td width="50%"><img src="docs/images/tasks-center.png" alt="全屏系统任务中心与双轨实时速率" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>防封备份计划</b> · 滚动 24h 750 GB 硬熔断仪表 · 定时镜像与增量规则</sub></td>
+    <td align="center"><sub><b>全屏系统任务中心</b> · 源端读取/目标写入双轨进度 · 并发热调</sub></td>
+  </tr>
+</table>
+
+---
+
+### 4. 官方 MediaInfo CLI 跨云洗版对比 & 115 云端智能整理
+
+- **1~2 MiB 零落盘洗版对比**：内置官方 MediaArea MediaInfo CLI + `127.0.0.1` 回环 Range 代理，仅拉取 1~2 MiB 头尾流并跨云 SHA-1 缓存，一键高亮对比 **Dolby Vision / HDR10+ / TrueHD Atmos / DTS:X / 内封中字 / 码率**；
+- **115 云端智能整理与跨库合并洗版**：支持一键导入公开离线元数据库（[MetaDB v2](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)）+ SHA-1 四层本地沉淀 + 两步只读预览与一键回滚，并支持已整理目录 0-API 直查 Emby SQLite 跨库合并与自动洗版。
+
+<img src="docs/images/mediainfo-compare.png" alt="官方 MediaInfo CLI 跨云双栏洗版对比" width="100%" />
+
+---
+
+### 5. 实时控制台 · 大号冷库 302 秒播 · 跨机加密迁移 · 一键在线更新
+
+- **大号 0 播放隔离 & 13ms 秒播**：主账号仅作冷库只读，播放全走小号池 / 中转护盾 / 用户自备（`/hub/` 零知识 ChaCha20-Poly1305 密封，管理员侧不可见明文），双 Keep-Alive 长连接池 + `PlaybackInfo` 异步预热；
+- **独创 fMP4 1.5s 秒扫 MediaInfo**：攻克无索引分片 4K `.mp4` 在传统方案下 `ffprobe` 必撞 35s 超时的顽疾，复用长连接 1.5 秒内存补全精准时长，零修改云端文件；
+- **开箱级运维闭环**：内置 **跨机口令加密配置迁移包（`.h115cfg`）与本机回滚快照**（一键带走全部云盘、凭据、映射与规则）、**面板侧栏一键自更新/回退**、Telegram 入库汇总/机器人命令、Webhook 告警与 Emby 删片联动。
+
+<img src="docs/images/dashboard.png" alt="hub115 实时控制台与 302 播放监控" width="100%" />
+
+---
+
+## 实测性能与架构
+
+> 基于 2 PB / 36 万+ 视频生产媒体库实测：
+
+| 指标 | hub115 表现 | 核心工程设计 |
+|---|---|---|
+| **运行依赖与内存** | **0 pip 依赖 · ~45 MiB** | 100% 纯 Python 3.10+ 标准库（无 Emby 模式仅 ~25 MiB），内置 `api115` 底层 SDK |
+| **302 直链首播延迟** | **~13 ms**（缓存命中） | 双端 Keep-Alive 池 + `PlaybackInfo` 黄金窗口预热 + 副本优先四级调度 |
+| **分片 fMP4 扫 MediaInfo** | **~1.5 s**（原 35s+ 超时） | `:8098` 独创内存补全 `mvhd/tkhd/mdhd/mehd` 通道，不改云盘文件、零影响播放 |
+| **跨云防封实体上传** | **80 ~ 120+ MB/s** | 4.0 秒传优先 + 零落盘流式 OSS 分片 + 滚动 24h 750 GB 防封硬熔断 |
+| **大号风控安全** | **大号 0 播放流量** | 全局跨进程限速 ≤ 3.0 req/s + 小号池 / 中转护盾 / `/hub/` 零知识自备隔离 |
 
 ```mermaid
 flowchart LR
-    C["Infuse / SenPlayer / VidHub<br/>小幻影视 / Emby 全端"] --> P["hub115-proxy :8097<br/>Keep-Alive + PlaybackInfo 预热 + 302"]
+    C["Infuse / SenPlayer / VidHub<br/>Emby 全端播放器"] --> P["hub115-proxy :8097<br/>Keep-Alive + PlaybackInfo 预热 + 302"]
     P -- "API / 本地盘直通" --> E["Emby Server :8096"]
     E -- "ffprobe 扫 MediaInfo" --> G["hub115-gateway :8098<br/>含 fMP4 1.5s 极速通道"]
-    P -- "L1 副本优先 → L2 全域 SHA-1 探测<br/>→ L3 分段无锁 4.0 秒传" --> W["115 小号池 / 中转护盾 / 用户自备 115"]
-    GD["Google Drive 多盘<br/>隔离 HTTP/SOCKS5 代理"] -- "4.0 秒传优先 + OSS 流式分片兜底<br/>滚动 24h 750GB 防封硬熔断" --> M["115 大号（冷库只读）"]
+    P -- "L1 副本 → L2 全域 SHA-1<br/>→ L3 分段无锁 4.0 秒传" --> W["115 小号池 / 护盾号 / 自备 /hub/"]
+    GD["Google Drive / 本地 / SMB / SFTP"] -- "4.0 秒传优先 + OSS 流式分片<br/>24h 750GB 防封硬熔断" --> M["115 大号（冷库只读）"]
     M -. "生活事件增量 / 0-API SQLite 浏览" .-> W
-    S["hub115-web :8115<br/>多云文件 / 备份计划 / Emby 海报墙"] --> E
+    S["hub115-web :8115<br/>多云双栏 / 备份 / 整理 / 海报墙"] --> E
 ```
 
 ---
 
-## 核心亮点
+## 一分钟 Docker 开箱即用（推荐）
 
-| 维度 | 工程创新与实测表现 |
-|---|---|
-| **纯标准库直连 · 零挂载零依赖** | 内置纯 Python 3.10+ 标准库 [`api115`](api115/)（含原生阿里云 OSS V1 分片上传），OpenAPI 优先 + 批量通道混合调度，跨进程共享限速严守全局 ≤ 3.0 次/秒，无需 `pip install` 任何第三方包，三服务常驻仅 **~45 MiB**。 |
-| **多存储防封备份计划 · 800 GB 硬熔断** | 原生全能跨存储互备引擎（**`Google Drive ↔ 115 ↔ 本机目录` 自由组合**，4 步可视化向导 + 完整文件过滤与在线测试器）：目标为 115 时走 **4.0 秒传优先 + 零落盘流式 OSS 分片兜底**（10 文件并行顺序长连接实测 80+ MB/s，内置回调防尖峰节流与 203 瞬断自动重试）与 **滚动 24h 750 GB 防封硬熔断**（硬红线 790 GB，彻底规避 115 超 800 GB 封禁 5 天），超额断点挂起到点续传，镜像同步 (`rclone sync`) 严守删前安全守卫。 |
-| **115 云端智能整理 · 跨库合并洗版** | 原生集成 **115 云端媒体智能整理**（支持新建/在线导入离线元数据库 + SHA-1 四层沉淀 + TMDB/豆瓣补全 + 两步只读预览与一键回滚）及 **已整理目录跨库合并自动洗版**（跳过重整理、0-API 直查本地 Emby SQLite 索引、自动匹配年份分桶与 10 大剧集分类、电影/剧集洗版铁律 + 综艺上下期防误洗 + Fail-Closed 实盘验收 + D4 延迟清壳零全扫 + 无损生活事件防洪；支持复用未过期/永久目录缓存实现 **0 请求秒出预览**，无 Emby 亦可合并至自定义 115 目录）。 |
-| **多标签云盘面板 · 滚动浏览与海报墙对比** | 统一管理 115、Google Drive（隔离 HTTP/SOCKS5 代理 + OAuth PKCE / `rclone.conf` 导入）与本机/SMB/SFTP 挂载：支持 **10 个多目录标签页跨盘秒切**、**固定视口虚拟滚动**（默认连续滚动 + 底栏一键切分页、已缓存目录树/Emby 本地索引自动 0-API 加载全目录畅滚万级文件、115 实时翻页严守防风控触底按需加载）、**文件筛选**（支持与 115 官方一致的 7 大分类 + 自定义后缀名按需递归筛选，快捷键 `Shift+F`，已缓存子树 0-API 瞬筛、GD/挂载盘统一支持且严禁 115 根目录全盘扫）、列表/网格/Finder 多级分栏三视图、**0 次 115 API 本地海报墙直读**（自动读取 `local_root` 中元数据同步或 Emby 落盘的 `poster`/`folder`/`fanart`；元数据同步默认关闭，开启后或由 Emby 将图片保存至媒体目录即可自动呈现）、GD 与挂载盘图片缩略图懒加载代理；内置 **官方 MediaArea 最新 MediaInfo CLI** + 独立 `127.0.0.1` 回环 Range 代理（1~2 MiB 头尾拉流、跨云 SHA-1 缓存），一键查看 DoVi/HDR10+/Atmos/中字洗版卡片并支持 **跨标签跨云盘双栏对比**；Emby 大库直读本地 SQLite 0ms 秒开，静态归档可设 `0` 永久落盘缓存。 |
-| **115 生活事件实时增量 + 全量兜底** | 纯标准库接入 115 生活事件（App / Web / 自动双通道），**严格只监控已启用的 Emby 映射目录**（外部目录事件自动剔除并 24h 负缓存），文件上传/改名/移动/删除分钟级增量落盘与持久化去抖通知 Emby，配合夜间定时全量对账兜底与防误删熔断，**零影响 302 播放延迟**。 |
-| **极速 STRM 生成引擎** | 本地压缩缓存目录树（局部强刷实时同步进缓存）+ **8 线程并行 `os.scandir`** + C 层路径清洗 + Linux **`dir_fd` 按目录分组 & `fork` 多进程无 GIL 写盘**（纯新建一次性降权免 `fchown`/`fchmod`/`.tmp`）+ **SQLite 差量轻量更新**（0 变更运行 = **0 行写库**）。 |
-| **Emby 精准局部扫描** | **永不触发全库扫描**：仅对真实变更目录调用 Emby `POST /Library/Media/Updated`（兼容 Jellyfin），内置**空目录祖先回退、同父目录超阈值自动折叠（不越 mapping 根）、分批平滑提交**与**原地升级纳秒级保留 `mtime` 零重扫**，配合海报墙单库强刷新剧秒级入库。 |
-| **独创 fMP4 1.5s 秒扫 MediaInfo** | 内置无索引分片 fMP4 内存补全加速器 + 30 分钟补丁缓存与 8s 硬超时保护，攻克 4K 国内流媒体分片 `.mp4` 在传统 FUSE 挂载或常规 302 下必卡 35s 超时的顽疾，**~1.5 秒** 精准还原完整时长、码率与音视频轨。 |
-| **端到端极速首播 & 零知识自备 (`/hub/`)** | 115 / Emby 双端 Keep-Alive 长连接池 + `PlaybackInfo` 异步预热 + 副本优先四级池调度（13ms 直出）+ 大号 0 播放冷库隔离；好友自备 115 Cookie 经纯标准库 **ChaCha20-Poly1305 + HKDF-SHA256** 个人密钥密封，管理员侧零明文留存。 |
-
----
-
-## 多云文件面板与 GD → 115 防封备份计划
-
-针对跨云上传 115 每日超过 800 GB 非秒传实体上传即封禁 5 天以及海量目录浏览卡顿两大痛点，`hub115 v0.3` 构建了完全自研的原生备份、任务中心与缓存体系：
-
-```text
-Google Drive（隔离 HTTP/SOCKS5 代理 · 共享团队盘 / 我的云端硬盘）
-  ├─ 1. 镜像预对比：同 SHA-1 改名/移动批量复用，Emby 目标支持 0-API 本地索引对比
-  ├─ 2. 4.0 纯秒传优先（3~5 线程）：秒传命中 & 已存在 0 实体流量、0 消耗 24h 配额
-  ├─ 3. OSS 流式分片兜底：未命中自动走 GD 零拷贝连续流 → 内存双缓冲池 → 最高 10 文件并行顺序阿里云 OSS 直传（`sequential + x-oss-enable-sha1` 强校验、32~128 MiB 大分片、零本地临时大盘，运行中 2s 热调并发/限速）
-  ├─ 4. 24h 配额硬熔断：默认 750 GB / 硬红线 790 GB（每次重试均精确记账），触顶保留 uploadId 挂起到点自动续传
-  └─ 5. 严格镜像守卫 + Emby 联动：存在延后/失败项绝不误删 115 多余文件；入库文件实时触发本地 STRM 与 Emby 刷新
-```
-
-- **独立全屏「系统任务中心」**：5 张彩色顶边 KPI 卡片 + 独立网盘图标双轨进度条（同时实时监控 **Google Drive 下载速率 / 缓冲满状态** 与 **115 分片上传速率**），并完整保留多段彩色进度条与按状态置顶筛选明细。
-- **零卡顿云盘浏览器**：115 与 GD 统一面板管理，Emby 映射大库直读本地 SQLite（0 API 秒开并汇总各级目录大小），任意静态归档目录可在右侧属性栏设 **`0` 永久缓存**并持久化落盘（重启不丢，面板内改名/移动/删除原地修补快照无需重拉）。
-
----
-
-## 独创特性：无索引分片 fMP4 1.5 秒极速 MediaInfo
-
-大量国内流媒体 4K WEB-DL `.mp4`（`ftypiso5` + 小 `moov(mvex)`）被切分为 **200~600 个链式 `moof+mdat` 分片** 且缺少 `mehd/mfra` 总时长索引。传统 FUSE 网盘挂载或常规 302 网关下，Emby 的 `ffprobe` 为了计算总时长会跨网络串行跳转数百次，几乎必撞 35 秒超时上限导致扫库失败。
-
-`hub115` 在 [`hub115/gateway/fmp4.py`](hub115/gateway/fmp4.py) 中实现了纯标准库的**零修改内存补全通道**：
-
-```text
-ffprobe (:8098)
-  ├─ 1. 仅对 Lavf/ffprobe 的 MP4 请求窥探前 32 KB（MKV 零窥探；常规 MP4 24h 缓存直出 302）
-  ├─ 2. 识别出含 mvex 的分片 fMP4 → 复用同一条 115 CDN 长连接读取文件尾 8 MB（全局 8s 硬 deadline）
-  ├─ 3. 解析末段 moof (tfdt + trun) 毫秒级还原精确总时长，内存补全 mvhd/tkhd/mdhd/mehd 并中和首片 sidx
-  └─ 4. 以非 seekable HTTP 200 OK 顺序喂给 ffprobe → ~1.5 秒输出完整精确 MediaInfo（零改动云端文件、零影响播放）
-```
-
-| 实测样例（3.35 GB 4K HEVC fMP4） | 传统 FUSE 挂载 / 常规 302 | `hub115` fMP4 极速通道 |
-|---|---|---|
-| 扫描耗时 | 35s+ 超时失败 | **`1.50 ~ 1.54 秒`** 一次成功 |
-| 时长 / 码率准确度 | 提取失败 / 缺失 | **微秒级精确时长 + 真实码率**（如 `3818.68s / 7.02 Mbps`） |
-| 对 115 源文件与播放影响 | — | **0 修改云端文件，0 影响 `:8097` 播放，普通 MKV/MP4 零开销** |
-
----
-
-## 115 生活事件实时增量与全量兜底
-
-彻底告别高频手动强刷或每半小时扫热区：`hub115` 内置纯标准库 115 生活事件增量引擎（[`api115/life.py`](api115/life.py) + [`hub115/sync/life.py`](hub115/sync/life.py)），与现有 SQLite 索引、目录树缓存与夜间定时全量组成单真源闭环：
-
-```text
-115 云端变动（上传/秒传/转存/复制/改名/移动/删除）
-  ├─ 1. 严格白名单监控：仅监控已启用（enabled=True）的 Emby 映射目录；其他目录事件极速剔除（0 MB 内存、不入库、24h 未知父负缓存）
-  ├─ 2. 精准目录/文件识别：基于 file_category + pick_code 前缀（f=目录 / a~e=文件），外部移入/转存/复制目录自动补拉子树；库内或跨库移动本地零请求 rename，连同 -mediainfo.json / 字幕一起迁移
-  ├─ 3. 零影响 302 播放：固定 rate=3.0 进跨进程限速器（槽位仅占 0.33s），App(>=5s)/Web(>=2s) 冷却在锁外执行；三把跨进程锁严格有序 A→W，全量运行时自动让行
-  ├─ 4. 持久化 Emby 去抖刷新：新增/删除 STRM 精确到文件级 Created/Deleted，安静去抖（默认 60s）与大目录（>1000 STRM）防全扫守卫，重启不丢队列
-  └─ 5. 零重拉平滑接入 + 夜间全量兜底：已有几十万库一键开启自动锚定游标不重拉；配合每晚 1 次定时全量兜底修复 115 协议盲区（回收站还原、部分 OpenAPI 漏事件、洪峰降级）
-```
-
-> 在 Web 面板 **「STRM 同步」** 顶部卡片即可一键开关、切换轮询间隔（`30s / 1m / 2m / 5m`）与通道（`App / Web / 自动`），并查看「最近事件」弹窗（仅展示命中已启用 Emby 目录的中文语义变动）与一键处理删除熔断。建议在 **「系统设置 → 定时同步计划」** 保留每晚 1 次全量对账（如 `30 4 * * *`）。
-
----
-
-## Emby 精准局部扫描与零重扫策略
-
-针对几十万文件级别的超大媒体库，全库扫描动辄数十分钟且极易拖慢 Emby 数据库。`hub115` 在 [`hub115/sync/emby.py`](hub115/sync/emby.py) 中实现了零惊扰的**精准局部刷新引擎**（兼容 Emby / Jellyfin）：
-
-```text
-STRM 差量落盘（仅记录实际新增 / 迁移 / 删除目录）
-  ├─ 1. 保留 mtime 零重扫：旧 STRM 原地升级为 SHA-1 格式时还原原始纳秒级 mtime 且不推送刷新，Emby 零全库重扫
-  ├─ 2. 路径换算 + 祖先回退：按 local_root → emby_root 自动转换路径；删片后被剪枝的空目录自动回退至最近现存父目录
-  ├─ 3. 智能折叠去重：按优先级去重，同父目录变更子目录 > 20 个时由深到浅向上折叠（止于 mapping 根，绝不越界扫全库）
-  └─ 4. 分批平滑提交：每批 50 条（批间 1s）POST /Library/Media/Updated，热区新剧秒级入库，单次告警不阻断主流程
-```
-
----
-
-## 一分钟 Docker 开箱即用（统一部署 · 按需自动拉起）
-
-单镜像内置三项服务（`Web :8115` / `Proxy :8097` / `Gateway :8098`），自动支持 `linux/amd64` 与 `linux/arm64`：
-- **无 Emby 机器（如海外高带宽备份 / 多云管理机）**：只需挂载 `./config:/config`，默认仅运行 `:8115` 管理面板（**~25 MiB**），`:8097` 与 `:8098` 静默待命零占用；
-- **日后随时接入 Emby 无需重装**：在网页「系统设置」填入 Emby 地址与 API Key（或新增 STRM 映射）后，容器 2 秒内自动热拉起反代与 MediaInfo 网关。
-
-### 1. 创建 `docker-compose.yml`
+支持 `linux/amd64` 与 `linux/arm64`，单镜像内置 `Web :8115` / `Proxy :8097` / `Gateway :8098`（后两项按需自动热拉起）：
 
 ```yaml
 services:
@@ -142,252 +138,128 @@ services:
     container_name: hub115
     init: true
     restart: unless-stopped
-    network_mode: host              # 推荐：无 Emby 时仅监听 :8115；日后接 Emby 零重装自动开 :8097/:8098
+    network_mode: host              # 推荐：无 Emby 仅开 :8115；网页填 Emby 后自动开 :8097/:8098
     ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
+      nofile: { soft: 65536, hard: 65536 }
     environment:
       - TZ=Asia/Shanghai
-      # 可选：若同机已装 Emby 可直接取消注释（也可稍后在网页「系统设置」填写自动拉起）
-      # - EMBY_URL=http://127.0.0.1:8096
+      # - EMBY_URL=http://127.0.0.1:8096   # 可选，也可启动后在网页「系统设置」填写
     volumes:
-      - ./config:/config            # 唯一必需挂载：配置、Cookie、密钥、SQLite 与永久目录缓存
-      # 可选：仅需生成 STRM 接入 Emby 时取消注释（建议与 Emby 内路径一致）
-      # - /mnt/strm:/strm
+      - ./config:/config            # 唯一必需挂载：配置、Cookie、加密金库、SQLite 与缓存
+      # - /mnt/strm:/strm           # 可选：接入 Emby 生成本地 STRM 时挂载
 ```
 
-> 若使用 `bridge` 网络，注释 `network_mode: host`，按需映射 `8115:8115`（接入 Emby 时追加 `8097:8097`、`127.0.0.1:8098:8098`）即可。
-
-### 2. 三步上手（全程网页可视化，零命令行）
-
 ```bash
-# 1. 启动容器并查看首次自动生成的随机管理员密码
+# 1. 启动容器并查看首次生成的随机管理员密码
 docker compose up -d && docker logs hub115
 ```
 
-2. 打开 `http://<你的IP>:8115` 登录后，扫码绑定 115 主账号（可选添加 Google Drive 及独立代理）——**此时无需 Emby 即可立即使用「云盘文件」与「备份计划」**（支持 4.0 秒传 + OSS 流式分片兜底 + 滚动 24h 750 GB 防封硬熔断）。
-3. *(可选 · 接入 Emby 时)* 在「系统设置」填入 Emby 地址与 API Key、在「STRM 同步」添加目录映射并挂载 `/strm`，容器会自动热拉起 `:8097` 播放反代与 `:8098` MediaInfo 网关；在「账号与缓存」扫码添加播放小号后，客户端连接 **`:8097`** 即可畅享秒播。
+2. 浏览器访问 `http://<你的IP>:8115` 登录，扫码绑定 115（可选接入 Google Drive / SMB / SFTP），立即可用多云文件面板、星标、筛选与防封备份计划。
+3. *(可选 · 接入 Emby)* 在「系统设置」填入 Emby 地址与 API Key、在「STRM 同步」添加目录映射并开启「115 实时增量」，`:8097` 播放反代与 `:8098` 扫库网关将在 2 秒内自动拉起。
 
-### 端口与环境变量
-
-| 端口 | 服务 | 启动方式 | 说明 |
+| 端口 | 服务 | 启动策略 | 说明 |
 |---|---|---|---|
-| **`8115`** | `hub115-web` | 始终启动 | Web 管理面板（多云文件、备份计划、STRM 同步、海报墙、用户与设置） |
-| **`8097`** | `hub115-proxy` | `auto` 按需拉起 | Emby 302 播放反代 & `/hub/` 自助绑定中心（填入 Emby 后自动启动） |
-| **`8098`** | `hub115-gateway` | `auto` 按需拉起 | 供同机 Emby `ffprobe` 秒扫 MediaInfo（配置映射与主账号后自动启动） |
+| **`8115`** | `hub115-web` | 始终启动 | Web 管理面板（多云双栏、防封备份、STRM 同步、任务中心、设置与迁移） |
+| **`8097`** | `hub115-proxy` | `auto` 按需拉起 | Emby 302 播放反代 & `/hub/` 用户自备绑定中心 |
+| **`8098`** | `hub115-gateway` | `auto` 按需拉起 | 供同机 Emby `ffprobe` 极速扫描 MediaInfo（含 fMP4 1.5s 通道） |
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `TZ` | `Asia/Shanghai` | 容器时区 |
-| `WEB_PORT` | `8115` | 自定义 Web 管理面板监听端口（首次生成 `config.json` 时写入） |
-| `EMBY_URL` | *(空 · 可选)* | 上游 Emby 地址（留空不启反代；也可日后直接在网页填写） |
-| `GATEWAY_HOST` | `127.0.0.1` | MediaInfo 网关监听地址（bridge 网络可设为 `0.0.0.0`） |
-| `ENABLE_PROXY` / `ENABLE_GATEWAY` | `auto` | `auto`（按需自动热拉起，推荐）/ `true`（强制启用）/ `false`（禁用） |
-| `ENABLE_WEB` / `ENABLE_LIFE` | `true` / `false` | 按需单独启停面板，或无面板时设 `ENABLE_WEB=false` + `ENABLE_LIFE=true` 仅跑生活事件守护 |
+### 原生 Python 部署（无 Docker）
 
-### 健康检查 `/health`
-
-`:8115/health` 免登录，HTTP 状态码恒为 `200`（业务告警不会让 Docker 把容器标为不健康）。除 `status` / `version` / `task_running` 外，`components` 给出脱敏状态枚举；只读本地记录，不请求 115，读不到时为 `unknown`。
-
-| 组件 | 取值 |
-|---|---|
-| `life` | `ok` 正常 / `partial` 部分映射冻结 / `stopped` 暂停、熔断、洪峰降级或全部冻结 / `error` 瞬时拉取连续失败（≥3 次）、认证/致命错误或应用失败 / `disabled` 未启用 / `unknown`（含超过 1 小时（或 10 个轮询间隔）未成功拉取） |
-| `master_cookie` | `ok` 近 24 小时内有成功记录 / `invalid` 记录到登录失效 / `missing` 未配置 / `unknown`（未启用 Life 且近期无任务时常见） |
-| `last_task` | 面板最近一次结束的同步任务：`ok` / `partial` / `tripped` / `failed` / `stopped` / `none` / `unknown`（不含命令行任务、备份与整理作业） |
-| `risk_pause` | `active` 有进程处于 115 风控停顿 / `none` / `unknown` |
-
-风控停顿记录写在限速锁目录（默认 `~/.p115_api`）；面板与其他进程的运行用户不同时，需设置相同的 `P115_LOCK_DIR`。
-
-### 状态通知 Webhook（默认关闭）
-
-在「系统设置 → STRM 同步 → 状态通知 Webhook」填写接收地址并启用（或改 `config.json` 的 `webhook` 节）。面板每 20 秒检查一次上表组件，同一新状态连续两次出现才算变化，变为异常（`alert`）和恢复正常（`recovery`）时各 POST 一次；`unknown`、`disabled`、`last_task=none`（尚无任务）和手动终止任务（`last_task=stopped`）不算事件。不内置任何通知渠道，需要时由接收端转发。
-
-```json
-{"event": "alert", "component": "life", "old_state": "ok", "new_state": "error",
- "time": "2026-01-01T12:00:00+08:00", "message": "life: ok -> error"}
-```
-
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| `webhook.enabled` | `false` | 是否发送通知 |
-| `webhook.url` | `""` | `http` / `https` 地址，不支持 `user:password@`；路径常含令牌，面板只回显协议与主机 |
-| `webhook.header_name` | `Authorization` | 密钥请求头名 |
-| `webhook.header_value` | `""` | 密钥请求头值，留空不发送；更换地址时须重填或清除 |
-
-- 2xx 视为成功；否则在 5 秒、30 秒后各重试一次，仍失败只记日志。单次超时 5 秒；不跟随重定向，不使用环境代理。`http` 地址为明文传输。
-- 通知状态记录在数据库同目录的 `webhook_state.json`，面板重启后不重复发送。
-- 配置文件里的 `webhook` 节写错只会停用通知（启动时告警），不影响同步与播放。
-
-### Emby 删片联动 115（默认关闭）
-
-在 Emby 里删除影片、单集、季或剧后，把对应的 115 源文件移入回收站。只移入回收站，不彻底删除，也不清理云端空目录、nfo 和图片。
-
-**设置**
-
-1. 「系统设置 → STRM 同步 → Emby 删片联动 115」生成令牌、复制地址、启用并保存，再在需要的映射里勾选「Emby 删片联动」。两处都开才生效。
-2. Emby 安装[神医助手](https://github.com/sjtuross/StrmAssistant)或 [MediaInfoKeeper](https://github.com/honue/MediaInfoKeeper)，开启其删除通知。
-3. Emby「通知 → Webhook」填入该地址，类型 `application/json` 或 `multipart/form-data`，勾选插件提供的 `deep.delete` 事件。
-
-**哪些事件会删**
-
-| 事件 | 来源 | 处理 |
-|------|------|------|
-| `deep.delete` | 上述插件，仅在用户主动删除时发送，正文 `Mount Paths` 列出被删 STRM 的内容 | 核对通过后自动移入回收站 |
-| `library.deleted` | Emby 4.8 起的原生通知；扫库、改名、掉盘时同样会发，正文无法区分 | 只进「待确认」，由人决定 |
-
-类型只认 `Movie`、`Episode`、`Season`、`Series`。目标只从索引库取，提交前逐个核对：事件里的 pickcode 与 SHA-1、索引库记录、本地 STRM 已消失、115 当前的文件 ID / pickcode / SHA-1 / 名称 / 所在目录，以及只属于一个映射。任何一项不符都不删，原因显示在记录里。
-
-**保护**
-
-- 收到事件后静默 15 秒再整批处理；单个事件或 24 小时累计超过上限时整批暂停，等人确认。映射里半数以上 STRM 不见时视为掉盘，同样暂停。
-- 台账在数据库同目录的 `emby_delete.json`。重复事件只执行一次；请求超时或进程中断后，先核对 115 与回收站，结果不明就转人工，不自动重发。
-- `cookie_only` 账号同样可用。
-
-**已知限制**
-
-- Emby 不能自定义请求头，令牌只能放在 URL 里，会出现在 Emby 自己的日志中，请勿与其他密码共用。Hub115 日志不记录它；也支持 `X-Hub115-Token` 请求头。
-- 只处理 Hub115 格式且状态为「已同步」的 STRM，旧格式需先开启接管升级。
-- 索引库还没来得及同步的文件、直接从文件系统删除的 STRM 不会触发删除。
-- 只删本地副本也已消失的字幕。短时间内连删同目录多集时，后一集的字幕可能已被同步补回，会留在 115。
-- 映射的云端目录与索引库登记的不一致，或有映射的云端目录无法识别时，不删除。
-- `safety.max_delete_count=0` 会禁止删除任何本地文件；若此时 STRM 又被补回，115 文件已删而本地残留，记录会显示联动失败。
-- 限制：只在面板运行时有通知；接收端可能收到重复消息，重试耗尽则收不到；停机期间或发送重试期间出现又消失的短暂状态可能漏掉。
-
-### 添加链接（离线下载与分享转存）
-
-面板「添加链接」页：磁力 / ed2k / HTTP(S) 链接提交给 115 离线下载（云下载），115 分享链接先列出内容、勾选后转存，都存到你选定的主账号 115 目录。入库后的 STRM 仍由现有 Life 增量和全量同步生成；目录不在任何映射内时会提示「不会生成 STRM」。纯手动功能，不打开该页不会多发任何请求。
-
-- 只支持主账号 Cookie（`cookie_only` 即可）；离线下载配额由 115 账号决定。
-- 提交超时或断线时**不自动重发**，请先查看任务列表或目标目录。
-- 面板记住每条「链接（磁力按 info hash）或分享条目 + 目标目录」的提交结果，再次提交不会发给 115，只显示原结果；点「已核对，重新提交」才会重发，明确失败的可直接重试。记录只在内存里，面板重启后清空。
-- 只新增内容，不覆盖、删除或移动已有文件；同名内容如何处理由 115 决定。移除任务记录不会删除已下载的文件。
-- 单次最多 50 条离线链接、转存最多勾选 500 项；任务列表只在页面打开时每 60 秒刷新。
-- Hub115 自己不访问你粘贴的地址；遇到风控或验证要求会停下并提示，需到 115 网页或 App 处理。
-
-### Telegram 通知（默认关闭）
-
-在「系统设置 → STRM 同步 → Telegram 通知」填写 Bot Token 和发送目标并启用（或改 `config.json` 的 `telegram` 节），保存后可点「发送测试」逐个目标查看结果。目标可以是私聊、普通群、超级群组（`-100` 开头的 ID）、公开群 `@用户名`，发到群内话题时写 `会话ID:话题ID`。私聊要先给机器人发 `/start`；群里要先把机器人拉进去。通知本身只发不收；收命令是另一个开关，见下面「机器人命令」。
-
-**消息包含片名和文件名，请只发给信任的会话。** 消息只由状态、任务名、映射名、数量、耗时、片名季集和认不出时的文件名组成，不带报错原文、目录路径、账号、Cookie、直链和 Token。
-
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| `telegram.enabled` | `false` | 总开关 |
-| `telegram.bot_token` | `""` | @BotFather 给出的 Token；面板不回显 |
-| `telegram.targets` | `[]` | 字符串数组，每项 `会话ID[:话题ID]` 或 `@用户名[:话题ID]`，最多 20 个；话题 `1`（General）按不带话题发送 |
-| `telegram.alerts` | `true` | 组件异常与恢复（与 Webhook 同一套检测） |
-| `telegram.tasks` | `true` | 面板同步任务完成摘要：任务名、结果、数量、耗时 |
-| `telegram.ingest` | `true` | 入库汇总 |
-| `telegram.proxy` | `""` | `http://主机:端口` 或 `socks5://主机:端口`，可带账号，不带路径和参数；留空沿用 `tidy.proxy`，再留空则读 `HTTPS_PROXY` / `NO_PROXY` |
-| `telegram.api_base` | `""` | 留空为 `https://api.telegram.org`；自建 Bot API 时填根地址，`http` 只限本机或内网且不经代理；更换时须重填 Token |
-
-- **入库汇总**按映射、剧名、季合并，例如 `剧名 (2024) S01E01–E12`；安静 90 秒（或 1.5 个 Life 轮询间隔）后发送，持续有新增时最长等 10 分钟。超过 200 项、或首次全量 / 重建，只报各映射的数量。改名、移动、洗版替换、补写丢失的 STRM 不算入库；删除数量只在汇总末尾带一句。片名按文件名和目录名识别，认不出时列文件名。
-- 只在面板运行时发送。`sync` 子进程、命令行和 cron 只把入库记录写到数据库同目录的 `telegram_spool/`，面板运行时处理，超过 24 小时的丢弃。
-- 发送失败只记日志：429 按 `retry_after` 等待（最长 60 秒），网络错误和 5xx 重试两次（一条消息累计超过 5 分钟后，剩下的目标只发一次）；超时后重试时极少数情况会收到两条相同消息。多个目标互不影响。
-- 普通群升级为超级群组后自动改投新 ID（记在数据目录的 `telegram_chats.json`，不改配置文件），面板会提示更新目标。
-- 修改发送目标或开关总开关后，还没发出的入库汇总和任务摘要直接丢弃，不转给新目标。
-- 已知限制：
-  - 面板重启时正在发送的入库汇总和任务摘要不重发（可能少一条），告警会重发。
-  - 删旧与上新相隔超过 24 小时按新入库算；单次超过 2000 个文件的移动或替换只按数量计；累计删除超过 2 万条按 2 万计。
-  - `1080p/`、`2160p/` 这类清晰度目录直接放在映射根目录时，洗版可能算作入库。
-  - 先入库单集、随后换成包含它的双集文件且汇总还没发出时，汇总可能只列前一集。
-  - 群升级后如果新旧会话 ID 都配在目标里，同一条消息会收到两次。
-  - 目标持续失败时，每条消息最多重试约 5 分钟，后面的消息会相应延后。
-  - 关闭通知或换目标时，正在连接或已经发出的请求撤不回，仍可能送达原目标。
-  - 命令行常驻的 `life run` 在修改发送目标后需重启，否则它记下的入库记录会被丢弃。
-  - 告警状态文件恰好在检查瞬间读不出时，可能重复告警一次。
-  - 换目标后到面板下一次检查（约 1 秒）之间产生的入库记录会一起丢弃。
-
-#### 机器人命令（默认关闭）
-
-在同一张设置卡片里打开「启用机器人命令」，填允许的用户 ID。开关独立于通知，共用 `bot_token`、`targets`、`proxy`、`api_base`。面板用长轮询取消息，不需要公网地址。
-
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| `telegram.commands` | `false` | 机器人命令总开关 |
-| `telegram.users` | `[]` | 允许发命令的用户 ID（字符串数组，最多 20 个；可向 @userinfobot 查询）；不填不能启用 |
-| `telegram.link_dir` | `""` | 链接保存到的 115 目录 ID；留空不接收链接。设置页可直接取「添加链接」页上次选的目录 |
-
-- **谁能用**：用户 ID 在 `users` 里，且会话是 `targets` 里的数字会话 ID（`@用户名` 目标不接收命令）。匿名管理员、频道身份、转发、经其他机器人发出和编辑过的消息一律不执行。**群里其他成员看得到机器人的回复**（库名、片名、目录路径），请只用信任的群。
-- **发链接**：直接发磁力、ed2k、HTTP 或 115 分享链接（可多条，可带提取码），机器人回显类型、名称、末尾几位和目标目录，点「确认提交」才提交。分享是整个转存根层全部内容，只想挑几项请用面板。走面板「添加链接」同一个后端，结果不明时不重发。
-- **命令**：`/status`、`/sync [库名]`、`/tasks`、`/id`、`/help`。
-  - `/sync`：实时增量已开启时等同面板「立即检查」；未开启，或带库名时，走面板任务入口拉取云端目录树，只写有变化的部分，结束后回结果（本来就收任务摘要的会话只回一行）。删除熔断照常，Telegram 里没有放行删除的办法。
-- **冻结的库**：`/status` 里每个冻结库有「查看明细」按钮；同时开着通知和「组件异常与恢复」时，新冻结会主动发到各目标。看完明细再二次确认，只对这一个库做「重新对账」；超过删除上限仍保持冻结，需到面板放行。
-- **按钮**只能用一次，绑定发起人，10 分钟内有效（冻结通知里的「查看明细」任一授权用户 24 小时内可点）；面板重启或改了相关设置后旧按钮失效。
-- **积压不补执行**：面板启动时、断线超过 2 分钟后，期间发来的命令全部丢弃。
-- **群与话题**：在哪个话题发，就回到哪个话题。机器人默认开着隐私模式，群里直接发链接它收不到——回复机器人的某条消息再发，或在 @BotFather 用 `/setprivacy` 关闭隐私模式（改后需把机器人移出群再拉回），或设为管理员。命令不受影响。
-- **一个机器人只能有一个程序收消息**：别的程序也在用（或设置了 webhook）时，设置页提示「同一个机器人正被别的程序使用」并停止接收，不反复抢；解除后重新保存设置或重启面板。通知发送不受影响。
-- 已知限制：
-  - 发现冲突前的第一次轮询可能打断对方一次。关闭命令后 Telegram 里的命令菜单仍在。
-  - 面板重启后，待回的任务结果丢失，仍冻结的库会再通知一次。
-  - 已经发往 115 的请求和已经启动的任务，关闭开关后撤不回。
-  - 「此前已提交」的记忆在面板进程内（最多 2000 项，重启即清）；想重新提交同一链接请用面板。
-  - 面板停着时发生的群升级，需要手动把目标改成新会话 ID。
-  - 回复只在建连或握手阶段失败（确定没发出）时重发一次，超时等可能已送达的不重发；仍失败只记日志，不改投别处。按钮提示遇到网络失败会重试一次。
-  - 恰在任务结束或发送冻结提醒时开关通知，任务结果或提醒可能重复一次。
-
-### 离线元数据库（MetaDB v2 公开数据集）
-
-115 云端媒体智能整理支持直接下载社区公开的 **Schema v2.0 离线元数据库**（零网盘路径、零私密信息、已通过 `audit_public_db` 全库防泄漏与 `content_sha256` 完整性校验）：
-
-- **发布页**：[`metadb-v2` Release](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)
-- **核心元数据包（必选，~900 MiB `.sqlite.gz`）**：`ctmdb-2026-12-22.sqlite.gz`（含 47.7 万+ 影视主记录、多语言别名与 FTS5 索引）
-- **文件指纹包（可选，~165 MiB `.sqlite.gz`）**：`ctmdb_fp-2026-12-22.sqlite.gz`（含 69.1 万+ 视频与原盘 SHA-1 指纹，用于 L0 秒级命中）
-- **使用方式**：
-  1. 在面板「系统设置 → 媒体整理」中直接粘贴 GitHub Release 资产直链（支持配置代理开关），一键后台流式下载、解压、审计并自动启用；
-  2. 或手动下载解压 `ctmdb.sqlite`（以及可选的 `ctmdb_fp.sqlite`）到同一目录，在设置页通过「自有本地离线库」指向该目录即可。所有实时沉淀、人工修正与撤销日志均独立写入 `ctmdb_local.sqlite`，后续升级公开包无需合并、永不覆盖本地沉淀。
-
----
-
-## 原生 Python 部署（无 Docker）
-
-仅需 **Python ≥ 3.10**（Linux / Windows 均可），无需虚拟环境、无需安装任何 pip 包：
+仅需 **Python ≥ 3.10**（Linux / Windows 均可），无需虚拟环境、无需 `pip install`：
 
 ```bash
-git clone https://github.com/blu-jeans/hub115.git
-cd hub115
+git clone https://github.com/blu-jeans/hub115.git && cd hub115
 cp hub115/config.example.json hub115/config.json
-
-# 1. 启动管理面板（仅需此一条即可在网页扫码登录 115 / 添加 GD / 使用多云管理与防封备份）
-python3 -m hub115 web                           # :8115 管理面板
-
-# 2. 可选：需要接入 Emby 302 播放与 MediaInfo 扫库时，再按需启动以下两项（建议配 systemd）
+python3 -m hub115 web                           # :8115 管理面板（独立可用）
+# 按需接入 Emby 时追加：
 python3 -m hub115 proxy                         # :8097 Emby 302 播放反代
 python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
 ```
 
 ---
 
-## 仓库结构
+## 进阶功能与运维参考（按需展开）
+
+<details>
+<summary><b>1. 环境变量与 Docker Bridge 网络说明</b></summary>
+
+- 若使用 `bridge` 网络，注释 `network_mode: host`，按需映射 `8115:8115`（接入 Emby 时追加 `8097:8097`、`127.0.0.1:8098:8098`）。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `TZ` | `Asia/Shanghai` | 容器时区 |
+| `WEB_PORT` | `8115` | 自定义 Web 管理面板监听端口 |
+| `EMBY_URL` | *(空)* | 上游 Emby 地址（留空不启反代，也可日后网页填写） |
+| `GATEWAY_HOST` | `127.0.0.1` | MediaInfo 网关监听地址（bridge 网络可设 `0.0.0.0`） |
+| `ENABLE_PROXY` / `ENABLE_GATEWAY` | `auto` | `auto`（按需热拉起）/ `true`（强制）/ `false`（禁用） |
+| `ENABLE_WEB` / `ENABLE_LIFE` | `true` / `false` | 按需单独启停面板，或无面板仅跑生活事件守护 |
+
+</details>
+
+<details>
+<summary><b>2. 离线元数据库（MetaDB v2 公开数据集）</b></summary>
+
+115 云端媒体智能整理支持直接下载社区公开的 **Schema v2.0 离线元数据库**（零网盘路径、零私密信息、已通过全库防泄漏审计与 `content_sha256` 校验）：
+- **发布页**：[`metadb-v2` Release](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)
+- **核心元数据包（必选，~900 MiB `.sqlite.gz`）**：含 47.7 万+ 影视主记录、多语言别名与 FTS5 索引；
+- **文件指纹包（可选，~165 MiB `.sqlite.gz`）**：含 69.1 万+ 视频与原盘 SHA-1 指纹，用于 L0 秒级命中；
+- 在面板 **「系统设置 → 媒体整理」** 直接粘贴直链即可一键流式下载、解压、审计并启用；本地沉淀写入独立 `ctmdb_local.sqlite`，升级公开包永不覆盖。
+
+</details>
+
+<details>
+<summary><b>3. 跨机加密配置迁移与 CLI 命令（.h115cfg）</b></summary>
+
+- **Web 入口**：在「系统设置 → 备份迁移」可一键导出**口令加密完整迁移包**（ChaCha20-Poly1305 + `scrypt`，覆盖 115 主/副账号、GD、本地/SMB/SFTP 挂载、STRM 映射、备份规则、缓存策略、反代小号池与用户自备账号等 12 大模块）或**严格白名单脱敏 JSON**；新机导入支持四步预演、跨 Windows/Linux 本地路径替换、自动留存本机回滚快照与单事务原子切换。
+- **CLI 入口**：`hub115 config export` / `hub115 config import` / `hub115 config snapshots list|restore|delete`。
+
+</details>
+
+<details>
+<summary><b>4. 健康检查 /health、Webhook 告警、Telegram 通知与机器人命令</b></summary>
+
+- **免登录健康检查 `:8115/health`**：恒返 HTTP `200`，输出 `status`、`version`、`boot_id`、`task_running` 与脱敏组件枚举（`life` / `master_cookie` / `last_task` / `risk_pause`），只读本地状态零 115 请求。
+- **状态通知 Webhook（默认关闭）**：在「系统设置 → STRM 同步」配置接收地址，每 20s 检测组件异常（`alert`）与恢复（`recovery`），支持自定义鉴权请求头与重试。
+- **Telegram 通知与机器人命令（默认关闭）**：支持组件告警、任务摘要、按剧季合并的入库汇总（支持私聊、群组与话题），并可选开启长轮询机器人命令（`/status`、`/sync [库名]`、`/tasks`、`/id`、`/help` 及直接发送磁力/ed2k/HTTP/115 分享链接二次确认提交，严格按白名单用户 ID 与会话 ID 鉴权）。
+
+</details>
+
+<details>
+<summary><b>5. Emby 删片联动 115 回收站 & 离线下载/分享转存</b></summary>
+
+- **Emby 删片联动（默认关闭）**：配合神医助手或 MediaInfoKeeper 的 `deep.delete` Webhook，逐项核对 pickcode、SHA-1、本地 STRM 消失与云端现状后将 115 源文件安全移入回收站（不彻底删除，具备 15s 聚合、上限熔断与掉盘防护）；原生 `library.deleted` 仅进「待确认」由人工决策。
+- **云下载与分享转存**：面板「云盘文件 → 云下载 / 链接分享」支持磁力、ed2k、HTTP(S) 离线下载（单次 ≤50 条）与 115 分享链接勾选转存（≤500 项），提交结果内存防重、超时绝不盲目重发。
+
+</details>
+
+<details>
+<summary><b>6. 仓库目录结构（v0.12.12 · SQLite WAL v10）</b></summary>
 
 ```text
 hub115/
-├── api115/                  # 零依赖 115 底层统一 SDK（Keep-Alive 池、限速门控、目录树、4.0 秒传、阿里云 OSS V1 分片上传）
-├── hub115/                  # 多云管理 + 防封备份 + STRM 同步 + Emby 302 反代 + 加密金库 + Web 面板
-│   ├── core/                # 配置、SQLite WAL v6 差量索引、跨进程锁、dir_fd/多进程写盘、C 层高速路径编码
-│   ├── sync/                # 目录树持久化缓存 v2、115 生活事件实时增量引擎、外挂字幕、Emby 去抖局部刷新
-│   ├── drive/               # 115 云盘面板服务、Emby 0-API 本地 SQLite 直读、目录永久缓存持久化与原地增量修补
-│   ├── clouds/              # 多云注册表、隔离 HTTP/SOCKS5 代理隧道、Google Drive v3 只读与 fast-list 子树缓存
-│   ├── rapid/               # GD → 115 多线程秒传与镜像同步引擎、流式 OSS 分片传输器、滚动 24h 800GB 配额账本
-│   ├── backup/              # 持久化备份计划规则、Cron/间隔调度器与 OSS 孤儿分片会话定时回收
-│   ├── gateway/             # MediaInfo 302 网关（有界连接池、fMP4 1.5s 极速探测加速）
-│   ├── playback/            # 副本优先四级池调度、全域 SHA-1 探测、4.0 秒传、异步批量写库、滑动直链缓存
-│   ├── proxy/               # Emby Keep-Alive 全流式反代、PlaybackInfo 改写与预热、WebSocket 隧道、/hub/
-│   ├── vault/               # 纯标准库 ChaCha20-Poly1305 AEAD + HKDF-SHA256 零知识密钥密封
-│   └── web/                 # 零构建原生 Web 面板（控制台、Emby 海报墙、云盘文件、备份计划、用户与账号池）
-├── docker/entrypoint.py     # 单容器多进程看护入口（指数退避重启 + 僵尸回收）
-├── docs/index.html          # 零构建静态项目官网（GitHub Pages /docs）
-├── .github/workflows/       # 多架构 Docker 自动构建并发布至 GHCR
-├── Dockerfile               # 轻量多架构镜像定义
-├── docker-compose.yml       # 一键编排模板
-└── LICENSE                  # MIT License
+├── api115/               # 零依赖 115 统一 SDK（Keep-Alive 池、限速门控、目录树、4.0 秒传、OSS V1 分片、星标/回收站/生活事件）
+├── hub115/
+│   ├── core/             # 配置校验、SQLite WAL v10 DAO、跨进程锁、dir_fd 多进程写盘
+│   ├── sync/             # 目录树缓存 v2、115 生活事件实时增量、元数据进度引擎、Emby 局部刷新
+│   ├── drive/            # 多云浏览服务、Emby 0-API 索引、子树快照、账号级星标索引、自然拼音排序、文件筛选、0-API 海报墙
+│   ├── clouds/           # 多云加密注册表、独立代理隧道与 Google Drive v3 客户端
+│   ├── storages/         # 本机 / SMB / SFTP 挂载驱动、有界后台筛选扫描器与大文件直传
+│   ├── rapid/ & backup/  # 全能多存储互备、4.0 秒传 + OSS 流式分片、滚动 24h 750 GB 防封硬熔断、Cron 调度
+│   ├── tidy/ & media/    # 115 云端智能整理、MetaDB v2 离线库、跨库合并洗版、官方 MediaInfo CLI 探测对比
+│   ├── proxy/ & gateway/ # Emby 302 播放反代、/hub/ 自助中心、MediaInfo 302 网关（含 fMP4 1.5s 秒扫）
+│   ├── playback/ & vault/# 小号池/护盾号调度、纯标准库 ChaCha20-Poly1305 + HKDF 加密金库
+│   ├── configpack/       # 跨机加密配置迁移包 (.h115cfg)、脱敏导出、四步预演与回滚快照
+│   └── web/              # 零构建原生 Web 面板、自更新/回退引擎、Telegram/Webhook/删片联动
+├── docker/entrypoint.py  # 单容器多进程看护与按需热拉起入口
+├── docs/                 # 零构建静态官网（GitHub Pages）与架构速查文档
+└── tests/                # 760+ 项全离线单元测试套件（零外网依赖）
 ```
+
+</details>
 
 ---
 
-## 致谢与参与贡献
+## 致谢与安全说明
 
-- **特别致谢 [`p115client`](https://github.com/ChenyangGao/p115client) 作者 [ChenyangGao](https://github.com/ChenyangGao)**：没有 `p115client` 对 115 网盘协议与接口生态的长期开源探索与无私分享，就没有这套纯标准库 `api115` 与 `hub115`。谨向作者及所有 115 开源社区贡献者致以最诚挚的敬意！
-- **欢迎参与共建**：无论你擅长底层协议优化、磁盘/SQLite 性能压榨、客户端兼容适配还是前端交互体验，都欢迎随时提 Issue 与 PR。
-- **隐私与安全**：所有敏感文件（`config.json`、`*cookie*`、`*open-token*`、`secrets/`、`*.key`、`*.db`、`logs/`、`tree_cache/`）均已被 [`.gitignore`](.gitignore) 与 [`.dockerignore`](.dockerignore) 强制排除，仅存于你本地挂载目录。本项目仅供个人网盘媒体库自动化整理与自托管播放使用，请遵守相关服务条款合法合规使用。
+- **特别致谢 [`p115client`](https://github.com/ChenyangGao/p115client) 作者 [ChenyangGao](https://github.com/ChenyangGao)**：没有 `p115client` 对 115 网盘协议与接口生态的长期开源探索与无私分享，就没有这套纯标准库 `api115` 与 `hub115`。
+- **隐私与安全**：所有凭据、Cookie、OpenAPI Token、密钥、数据库与日志仅保存在你本地挂载的 `./config` 目录，已被 [`.gitignore`](.gitignore) 与 [`.dockerignore`](.dockerignore) 强制排除，绝不混入代码仓或镜像。本项目仅供个人网盘媒体库自动化整理与自托管播放使用，请遵守相关服务条款合法合规使用。
