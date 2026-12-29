@@ -4,7 +4,7 @@
 
 **直连网盘官方 API · 100% 纯 Python 标准库的开源多云管理、防封备份与 Emby 302 播放全栈中枢**
 
-[![Version](https://img.shields.io/badge/Release-v0.12.12-2563EB?style=flat-square)](https://github.com/blu-jeans/hub115/releases/latest)
+[![Version](https://img.shields.io/badge/Release-v0.12.13-2563EB?style=flat-square)](https://github.com/blu-jeans/hub115/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#原生-python-部署无-docker)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981?style=flat-square)](#核心特性与界面预览)
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
@@ -233,7 +233,7 @@ python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
 </details>
 
 <details>
-<summary><b>6. 仓库目录结构（v0.12.12 · SQLite WAL v10）</b></summary>
+<summary><b>6. 仓库目录结构（v0.12.13 · SQLite WAL v10）</b></summary>
 
 ```text
 hub115/

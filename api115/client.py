@@ -63,6 +63,7 @@ from .life import (
     normalize_life_event,
 )
 from .oss import DEFAULT_OSS_ENDPOINT, OssError, OssToken, normalize_oss_endpoint, parse_oss_expiration
+from .pickcode import to_id
 from .ratelimit import P115Gate
 from .transport import NativeCookieClient, NativeOpenClient, P115URL, download_range_bytes
 from .utils import (
@@ -1328,12 +1329,42 @@ class P115ApiClient:
                 time.sleep(sleep_s)
         return out_dirs
 
-    # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（深度>=2走 Cookie fs_makedirs_app，单级走 OpenAPI）
+    # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（优先 OpenAPI 单次多级，回退 Cookie/逐级）
+
+    def upload_makedirs(self, rel_path: str, *, pid: str = "0") -> str:
+        """通过官方 OpenAPI 单次创建多级相对目录并返回叶子 cid（严格校验 cid != pid 防静默写回父目录）。"""
+        norm_p = normalize_115_path(rel_path)
+        pid_s = str(pid or "0").strip() or "0"
+        if not norm_p:
+            return pid_s
+        if not self.has_open:
+            raise BatchError("upload_makedirs 需要已配置的 OpenAPI 凭据")
+        pid_norm = pid_s.rpartition("_")[-1] if pid_s.startswith(("U_", "S_")) else str(to_id(pid_s))
+        resp = self._call_open(
+            "upload_makedirs_open",
+            lambda c: c.upload_makedirs_open,
+            norm_p,
+            pid=pid_s,
+            idempotent=True,
+        )
+        cid = str((resp or {}).get("cid") or "").strip()
+        if not cid or not cid.isdigit() or cid == "0" or cid == pid_norm:
+            data = (resp or {}).get("data") if isinstance((resp or {}).get("data"), Mapping) else {}
+            tgt = str((resp or {}).get("target") or data.get("target") or "").strip()
+            cand = tgt.rpartition("_")[-1]
+            if cand.isdigit() and cand != "0" and cand != pid_norm:
+                cid = cand
+            else:
+                cid = ""
+        if not cid:
+            raise BatchError(f"upload_makedirs_open 未返回有效子目录 cid: pid={pid_s} path={norm_p!r}")
+        self.dir_cache[(pid_s, norm_p)] = cid
+        return cid
 
     def ensure_dir(self, rel_path: str, *, pid: str = "0") -> str:
         """幂等创建相对目录路径并返回叶子 cid；已缓存直接 0 次请求返回。"""
         norm_p = normalize_115_path(rel_path)
-        pid_s = str(pid or "0").strip()
+        pid_s = str(pid or "0").strip() or "0"
         if not norm_p:
             return pid_s
         key = (pid_s, norm_p)
@@ -1363,8 +1394,33 @@ class P115ApiClient:
             self.dir_cache[key] = cid
             return cid
 
-        # 多级目录（深度 >= 2）借道 Cookie 高倍效 fs_makedirs_app（batch_ops 内部已绑定 gate 的预算与审计）
         rem_rel = "/".join(rem_parts)
+        has_cookie_channel = bool(
+            getattr(self, "cookie_client", None) is not None
+            and getattr(self.cookie_client, "cookies_str", "")
+            and getattr(self, "batch_ops", None) is not None
+        )
+        # 多级目录（深度 >= 2）优先走官方 OpenAPI 单次多级创建，失败无缝回退 Cookie / 逐级建目录
+        if len(rem_parts) >= 2 and self.has_open:
+            try:
+                cid_open = self.upload_makedirs(rem_rel, pid=cur_pid)
+                self.dir_cache[key] = cid_open
+                return cid_open
+            except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                raise
+            except Exception:
+                if not has_cookie_channel:
+                    # 仅 OpenAPI 模式下的兜底：逐级创建并缓存每层前缀
+                    walk_pid = cur_pid
+                    walk_parts = parts[:start_idx]
+                    for seg in rem_parts:
+                        walk_pid, _ = self._mkdir_single_open(seg, walk_pid)
+                        walk_parts.append(seg)
+                        self.dir_cache[(pid_s, "/".join(walk_parts))] = walk_pid
+                    self.dir_cache[key] = walk_pid
+                    return walk_pid
+
+        # Cookie 高倍效 fs_makedirs_app 兜底（batch_ops 内部已绑定 gate 的预算与审计）
         with self.gate.lock:
             cid_int = self.batch_ops.ensure_dir(rem_rel, pid=parse_int_safe(cur_pid, 0))
             cid_s = str(cid_int)
@@ -1927,6 +1983,87 @@ class P115ApiClient:
                 if isinstance(v, Mapping) and isinstance(v.get("url"), Mapping) and v["url"].get("url"):
                     return P115URL(str(v["url"]["url"]).strip(), pickcode=pc)
         return P115URL(str(url_obj or "").strip(), pickcode=pc)
+
+    SMALL_FILE_BATCH_MAX_BYTES = 50 * 1024 * 1024
+    SMALL_FILE_BATCH_SIZE = 50
+    _SMALL_URL_COOLDOWN_SEC = 300.0
+
+    def batch_small_file_urls(self, sha1s: Iterable[str], *, batch_size: int = SMALL_FILE_BATCH_SIZE) -> dict[str, str]:
+        """批量预取 <=50MB 小文件直链（需 Cookie 通道）；命中风控或异常立即熔断本轮批量通道并交给上层常规回退。"""
+        cc = getattr(self, "cookie_client", None)
+        if cc is None or not getattr(cc, "cookies_str", ""):
+            return {}
+        if float(getattr(self, "_small_url_disabled_until", 0.0)) > time.monotonic():
+            return {}
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in sha1s:
+            s = str(raw or "").strip().upper()
+            if len(s) == 40 and all(ch in "0123456789ABCDEF" for ch in s) and s not in seen:
+                seen.add(s)
+                clean.append(s)
+        if not clean:
+            return {}
+
+        step = max(1, min(int(batch_size or self.SMALL_FILE_BATCH_SIZE), 100))
+        out: dict[str, str] = {}
+        rr = int(getattr(self, "_small_url_rr", 0))
+        for batch in chunked(clean, step):
+            ch_idx = rr % 4
+            rr += 1
+            self._small_url_rr = rr
+            try:
+                resp = self._call_cookie(
+                    "batch_small_file_urls",
+                    lambda c: c.batch_small_file_urls,
+                    batch,
+                    channel_idx=ch_idx,
+                    idempotent=True,
+                )
+            except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                raise
+            except Exception:
+                # 任何风控/限流/接口异常均已由 _call_cookie 完整处理；立刻停用本轮批量通道避免继续换通道重试
+                self._small_url_disabled_until = time.monotonic() + self._SMALL_URL_COOLDOWN_SEC
+                break
+            part = resp.get("_small_urls") if isinstance(resp, Mapping) else None
+            if isinstance(part, Mapping):
+                for k, v in part.items():
+                    if k and isinstance(v, str) and v.startswith(("http://", "https://")):
+                        out[str(k).upper()] = v
+        return out
+
+    def read_url_bytes(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: float = 20.0,
+    ) -> bytes:
+        """从给定直链读取小文件字节（硬上限 50MB，最多读 max_bytes + 1 以便上层识别超长响应，遵守门控中止/冷却）。"""
+        url_str = str(url or "").strip()
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            return b""
+        want = int(max_bytes)
+        if want <= 0 or want > self.SMALL_FILE_BATCH_MAX_BYTES:
+            raise ValueError(f"read_url_bytes 仅支持 1..{self.SMALL_FILE_BATCH_MAX_BYTES} 字节: {want}")
+        gate = getattr(self, "gate", None)
+        if gate is not None:
+            chk = getattr(gate, "check_abort", None)
+            if callable(chk):
+                chk()
+            pause = getattr(gate, "pause", None)
+            if pause is not None and float(getattr(pause, "until", 0.0) or 0.0) > time.time():
+                raise RetryableApiError("115 处于风控暂停窗口，跳过直链拉取")
+        hdrs = {"User-Agent": "Mozilla/5.0"}
+        if isinstance(headers, Mapping):
+            for k, v in headers.items():
+                hdrs[str(k)] = str(v)
+        req = urllib.request.Request(url_str, headers=hdrs)
+        limit = want + 1
+        with urllib.request.urlopen(req, timeout=float(timeout)) as http_resp:
+            return http_resp.read(limit)
 
     def read_small_file(self, pickcode: str, max_bytes: int = 65536) -> bytes:
         """按需获取直链并 Range GET 读取小文件（如 NFO/字幕），优先官方 OpenAPI download_url_open。"""

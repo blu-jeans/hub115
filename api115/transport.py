@@ -893,6 +893,33 @@ class NativeOpenClient:
         """POST https://proapi.115.com/open/upload/init（官方 OpenAPI 上传初始化 / 秒传）。"""
         return self.request_open("/open/upload/init", method="POST", data=dict(payload))
 
+    def upload_makedirs_open(self, path: str, *, pid: int | str = 0) -> dict[str, Any]:
+        """通过官方 OpenAPI upload/init 单次创建多级相对目录并返回叶子 cid。"""
+        clean_path = "/".join(p.strip() for p in str(path or "").replace("\\", "/").split("/") if p.strip())
+        if not clean_path:
+            raise ValueError("upload_makedirs_open 需要非空相对路径")
+        pid_s = str(pid or "0").strip() or "0"
+        pid_norm = pid_s.rpartition("_")[-1] if pid_s.startswith(("U_", "S_")) else str(to_id(pid_s))
+        target = pid_s if pid_s.startswith(("U_", "S_")) else f"U_1_{pid_norm}"
+        resp = self.upload_init_open(
+            {
+                "fileid": "0" * 40,
+                "file_size": 0,
+                "file_name": ".",
+                "target": target,
+                "path": clean_path,
+            }
+        )
+        if isinstance(resp, dict) and resp.get("state"):
+            data = resp.get("data") if isinstance(resp.get("data"), Mapping) else {}
+            resp_target = str(data.get("target") or "").strip()
+            if resp_target:
+                resp["target"] = resp_target
+                leaf_cid = resp_target.rpartition("_")[-1]
+                if leaf_cid.isdigit() and leaf_cid != "0" and leaf_cid != pid_norm:
+                    resp["cid"] = leaf_cid
+        return resp
+
     def upload_get_token_open(self) -> dict[str, Any]:
         """GET https://proapi.115.com/open/upload/get_token（官方 OpenAPI 获取阿里云 OSS STS 上传凭据）。"""
         return self.request_open("/open/upload/get_token", method="GET")
@@ -1487,6 +1514,89 @@ class NativeCookieClient:
             timeout=timeout if timeout is not None else BATCH_HTTP_TIMEOUT,
             reuse=False,
         )
+
+    def batch_small_file_urls(
+        self,
+        sha1s: Sequence[str],
+        *,
+        channel_idx: int = 0,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """批量获取 <=50MB 小文件直链；失败响应原样返回给上层 _call_cookie 以完整触发风控暂停与续登。"""
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in sha1s:
+            s = str(raw or "").strip().upper()
+            if len(s) == 40 and all(ch in "0123456789ABCDEF" for ch in s) and s not in seen:
+                seen.add(s)
+                clean.append(s)
+        if not clean:
+            return {"state": True, "_small_urls": {}}
+
+        channels = (
+            ("life_v1", f"{LIFE_BASE_URL}/api/1.0/web/1.0/imgload/get_pic_url"),
+            ("life_v2", "https://q.115.com/ajax_request/get_pic_url"),
+            ("note_v1", "https://note.115.com/?ct=note&ac=get_pic_url"),
+            ("note_v2", "https://note.115.com/api/2.0/api.php?ac=get_pic_url"),
+        )
+        kind, ep_url = channels[int(channel_idx) % len(channels)]
+        form_bytes = urllib.parse.urlencode([("rs[]", s) for s in clean]).encode("utf-8")
+        resp = self._request(
+            ep_url,
+            method="POST",
+            data=form_bytes,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=timeout if timeout is not None else 20.0,
+            reuse=True,
+        )
+        if not isinstance(resp, dict):
+            return {"state": False, "error": "invalid_response"}
+        if not resp.get("state"):
+            return resp
+
+        def _force_full_size(u: str) -> str:
+            if "&i=0" in u:
+                return u.replace("&i=0", "&i=1")
+            if "&i=" not in u:
+                return u + "&i=1"
+            return u
+
+        data = resp.get("data")
+        raw_urls: list[str] = []
+        if kind == "life_v1" and isinstance(data, list):
+            for row in data:
+                if isinstance(row, Mapping):
+                    u = str(row.get("json") or "").strip()
+                    if u:
+                        raw_urls.append(_force_full_size(u))
+        elif kind == "life_v2" and isinstance(data, Mapping):
+            jlist = data.get("json")
+            if isinstance(jlist, list):
+                for u in jlist:
+                    us = str(u or "").strip()
+                    if us:
+                        raw_urls.append(_force_full_size(us))
+        elif kind in ("note_v1", "note_v2") and isinstance(data, list):
+            for u in data:
+                us = str(u or "").strip()
+                amp = us.find("&")
+                if us and amp >= 0:
+                    raw_urls.append(_force_full_size("https://q.115.com/imgload?" + us[amp + 1 :]))
+
+        out: dict[str, str] = {}
+        for u in raw_urls:
+            if not u.startswith(("http://", "https://")):
+                continue
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)
+            for qk in ("h", "r"):
+                vals = qs.get(qk)
+                if vals:
+                    cand = str(vals[0] or "").strip().upper()
+                    if cand in seen and cand not in out:
+                        out[cand] = u
+                        break
+        resp["_small_urls"] = out
+        return resp
 
     def download_url_app(
         self,

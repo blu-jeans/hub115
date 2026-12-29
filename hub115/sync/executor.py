@@ -1128,6 +1128,52 @@ def execute_subtitles(
             apply_file_changes(conn, mapping_id=mapping_id, deletes=_settle_tombstones(conn, mapping_id, mapping_cfg.local_root, [], written_rels, sub_batch, []), upserts=sub_batch)
             sub_batch.clear()
 
+    _SMALL_LIMIT = P115ApiClient.SMALL_FILE_BATCH_MAX_BYTES
+    _BATCH_CHUNK = P115ApiClient.SMALL_FILE_BATCH_SIZE
+    batch_url_fn = getattr(api, "batch_small_file_urls", None) if isinstance(api, P115ApiClient) else (getattr(type(api), "batch_small_file_urls", None) and getattr(api, "batch_small_file_urls", None))
+    sub_url_cache: dict[str, str] = {}
+    sub_prefetched_upto = 0
+    sub_batch_disabled = False
+    sub_fast_miss_streak = 0
+
+    def _on_sub_fast_result(hit: bool) -> None:
+        nonlocal sub_batch_disabled, sub_fast_miss_streak
+        if hit:
+            sub_fast_miss_streak = 0
+        else:
+            sub_fast_miss_streak += 1
+            if sub_fast_miss_streak >= 3 and not sub_batch_disabled:
+                sub_batch_disabled = True
+                sub_url_cache.clear()
+                if logger:
+                    logger("[hub115-sub] 小文件批量加速连续校验未命中，本轮已自动回退常规拉取")
+
+    def _prefetch_sub_window(start_idx: int) -> None:
+        nonlocal sub_prefetched_upto, sub_batch_disabled
+        if sub_batch_disabled or not callable(batch_url_fn) or total_n < 2 or start_idx < sub_prefetched_upto:
+            return
+        shas: list[str] = []
+        end_idx = min(total_n, start_idx + _BATCH_CHUNK)
+        for j in range(start_idx, end_idx):
+            op_j = sub_fetch_ops[j]
+            rf_j = op_j.remote_file
+            if (
+                rf_j is not None
+                and 0 < rf_j.size <= _SMALL_LIMIT
+                and len(rf_j.sha1) == 40
+                and rf_j.sha1 not in sub_url_cache
+                and not _blocked_md(op_j.dst_rel)
+                and (not op_j.dst_rel or local_key(op_j.dst_rel) not in failed_vacate_keys)
+            ):
+                shas.append(rf_j.sha1)
+        sub_prefetched_upto = end_idx
+        if len(shas) >= 2:
+            fetched = batch_url_fn(shas, batch_size=_BATCH_CHUNK)
+            if isinstance(fetched, dict) and fetched:
+                sub_url_cache.update(fetched)
+            elif isinstance(fetched, dict):
+                sub_batch_disabled = True
+
     try:
         for idx, op in enumerate(sub_fetch_ops, 1):
             assert op.fid and op.dst_rel and op.remote_file is not None
@@ -1141,11 +1187,24 @@ def execute_subtitles(
                 if progress is not None:
                     progress.settle(progress_map_idx, "failed")
                 continue
+            _prefetch_sub_window(idx - 1)
             rf = op.remote_file
             dst_p = _rel_to_path(mapping_cfg.local_root, op.dst_rel)
             if progress is not None:
                 progress.begin(progress_map_idx, op.dst_rel)
-            ok_sub, st, detail = fetch_subtitle(api, rf, dst_p, fsync=cfg.safety.fsync, perms=perms)
+            pre_u = None if sub_batch_disabled else sub_url_cache.get(rf.sha1)
+            if pre_u:
+                ok_sub, st, detail = fetch_subtitle(
+                    api,
+                    rf,
+                    dst_p,
+                    fsync=cfg.safety.fsync,
+                    perms=perms,
+                    prefetched_url=pre_u,
+                    on_fast_result=_on_sub_fast_result,
+                )
+            else:
+                ok_sub, st, detail = fetch_subtitle(api, rf, dst_p, fsync=cfg.safety.fsync, perms=perms)
             first_seen = op.prev_row.first_seen_run if op.prev_row is not None else run_id
             prev_att = op.prev_row.attempts if op.prev_row is not None else 0
             ts_now = utc_now_iso()
@@ -1313,6 +1372,58 @@ def execute_metadata(
     done_dirs: list[set[str]] = [set() for _ in tasks]
     skipped: set[int] = set()  # 文件系统不支持硬链接的映射
     exhausted = False  # API 预算耗尽
+
+    _META_SMALL_LIMIT = P115ApiClient.SMALL_FILE_BATCH_MAX_BYTES
+    _META_BATCH_CHUNK = P115ApiClient.SMALL_FILE_BATCH_SIZE
+    meta_batch_url_fn = getattr(api, "batch_small_file_urls", None) if isinstance(api, P115ApiClient) else (getattr(type(api), "batch_small_file_urls", None) and getattr(api, "batch_small_file_urls", None))
+    meta_url_cache: dict[str, str] = {}
+    meta_prefetched_upto = 0
+    meta_batch_disabled = False
+    meta_fast_miss_streak = 0
+
+    def _on_meta_fast_result(hit: bool) -> None:
+        nonlocal meta_batch_disabled, meta_fast_miss_streak
+        if hit:
+            meta_fast_miss_streak = 0
+        else:
+            meta_fast_miss_streak += 1
+            if meta_fast_miss_streak >= 3 and not meta_batch_disabled:
+                meta_batch_disabled = True
+                meta_url_cache.clear()
+                if logger:
+                    logger("[hub115-meta] 小文件批量加速连续校验未命中，本轮已自动回退常规拉取")
+
+    def _prefetch_meta_window(start_idx: int) -> None:
+        nonlocal meta_prefetched_upto, meta_batch_disabled
+        if meta_batch_disabled or not callable(meta_batch_url_fn) or len(queue) < 2 or start_idx < meta_prefetched_upto:
+            return
+        cap = _META_BATCH_CHUNK if remaining is None else min(_META_BATCH_CHUNK, max(0, remaining))
+        if cap < 2:
+            meta_prefetched_upto = len(queue)
+            return
+        shas: list[str] = []
+        scan_i = start_idx
+        while scan_i < len(queue) and len(shas) < cap:
+            _, n_j, _, _, op_j = queue[scan_i]
+            scan_i += 1
+            if n_j in skipped:
+                continue
+            rf_j = op_j.remote_file
+            if rf_j is None or not op_j.dst_rel:
+                continue
+            mcfg_j = tasks[n_j][0]
+            if os.path.lexists(_rel_to_path(mcfg_j.local_root, op_j.dst_rel)):
+                continue
+            if 0 < rf_j.size <= _META_SMALL_LIMIT and len(rf_j.sha1) == 40 and rf_j.sha1 not in meta_url_cache:
+                shas.append(rf_j.sha1)
+        meta_prefetched_upto = scan_i
+        if len(shas) >= 2:
+            fetched = meta_batch_url_fn(shas, batch_size=_META_BATCH_CHUNK)
+            if isinstance(fetched, dict) and fetched:
+                meta_url_cache.update(fetched)
+            elif isinstance(fetched, dict):
+                meta_batch_disabled = True
+
     try:
         with StageProgress(
             "metadata",
@@ -1322,7 +1433,7 @@ def execute_metadata(
             emit=progress_emit,
             pause_left=make_pause_left_fn(api),
         ) as prog:
-            for _, n, _, key, op in queue:
+            for q_idx, (_, n, _, key, op) in enumerate(queue):
                 mcfg, mapping_id, scan_cid, res = tasks[n]
                 assert op.dst_rel and op.remote_file is not None
                 if n in skipped:
@@ -1361,7 +1472,12 @@ def execute_metadata(
                     continue
                 prog.begin(n, op.dst_rel)
                 try:
-                    data, detail = download_verified(api, rf)
+                    _prefetch_meta_window(q_idx)
+                    pre_meta_u = None if meta_batch_disabled else meta_url_cache.get(rf.sha1)
+                    if pre_meta_u:
+                        data, detail = download_verified(api, rf, prefetched_url=pre_meta_u, on_fast_result=_on_meta_fast_result)
+                    else:
+                        data, detail = download_verified(api, rf)
                 except BatchFatalError:
                     failed[key] = time.time()
                     raise

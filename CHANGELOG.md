@@ -4,6 +4,34 @@
 
 ---
 
+## [v0.12.13] - 2026-12-29
+
+### 核心亮点：合入 4 项社区底层可靠性与数据安全修复 PR（#53–#56）、优化小文件下载与多级建目录请求效率、全面焕新 README 与 GitHub Pages 实拍展示官网
+
+### 修复与加固（合入社区 PR #53–#56，感谢 @ResidualBlood）
+
+- **跨存储「移动」逐文件版本核对与安全清理（PR #55、`hub115/backup/transfer_engine.py`、`hub115/storages/{base,local,smb,sftp}_driver.py`、`hub115/core/db.py`）**：
+  - 彻底取消跨存储移动完成后对选定顶层目录调用整目录递归删除的高危行为，改为在 `rapid_job_items` 幂等补列 `move_source_snapshot`（保持 Schema `v10` 兼容），清理前逐文件核对源端版本/大小/mtime/SHA-1，仅经单文件 `unlink()` 安全删除已核对未变文件，并仅自底向上 `rmdir()` 清理确认已空的子目录；传输或暂停期间新写入的文件自动保留并记入任务告警。
+  - 同步修复 Windows 下本地挂载 `DirEntry.stat()` 与 `os.stat()` 设备/inode 不一致导致本机源移动始终保留源文件的问题。
+- **Emby 通知队列短事务认领与令牌确认（PR #54、`hub115/core/db.py`、`hub115/sync/emby.py`）**：
+  - 为 `emby_pending` 幂等补列 `claim_token`（保持 Schema `v10` 兼容）并新增跨进程文件锁 `_emby_flush_lock`，避免 `life` 与 `drive-apply` 并发重复推送；在途发送期间新入队的同路径变化自动清除旧令牌得以完整保留，被折叠路径仅在代表路径发送成功后确认，进程崩溃或超时均可安全恢复重试。
+- **备份任务尾批 `fs_ops` 原子落盘与显式告警（PR #56、`hub115/rapid/{fs_ops,engine}.py`、`hub115/backup/transfer_engine.py`、`hub115/drive/linkage.py`、`hub115/core/db.py`）**：
+  - 抽取统一 `hub115/rapid/fs_ops.py`，将尾批 `fs_ops` 入库与 `fs_ops_seq` 自增放入同一 SQLite 事务并做有界写锁退避重试（兼顾长同步写锁容忍度）；严格区分「无待落盘项」与「落盘失败」，持续失败时将告警显式写入任务终态与日志。
+- **配置迁移崩溃恢复与热重载缓存清理加固（PR #53、`hub115/configpack/{_files,applier,snapshots}.py`、`hub115/web/config_transfer_api.py`、`hub115/cli.py`）**：
+  - 抽取 `_files.py` 循环写满处理 `os.write` 短写并强制 `fsync` 原子替换；回滚写盘失败或启动恢复查库遇锁异常时保留恢复日志并显式报错阻止覆盖（Web 返回 503、CLI 退出 1），不再误判已提交配置为未提交；热重载改用 `delete_tree_cache` 精准清理中文映射名缓存且不再误删同前缀库（如改 `TV` 误删 `TV.Kids`）。
+
+### 性能优化与文档焕新 (Improved & Docs)
+
+- **小文件下载与多级目录创建请求优化（`api115/{transport,client}.py`、`hub115/sync/{subtitles,executor}.py`）**：
+  - 优化外挂字幕与元数据批量下载的接口请求开销，内置严格字节长度与 40 位 SHA-1 双重校验、50 MB 硬上限与门控暂停检查，遇风控/失效完整透传告警并支持连续未命中自动熔断回退常规拉取；
+  - 优化 `api115.ensure_dir` 深层目录创建路径，OpenAPI 可用时单次完成多级目录创建（内置 `cid != pid` 校验防误写父目录），失败自动无缝回退 Cookie 或逐级创建。
+- **全面重设计 `README.md` 与 GitHub Pages 展示官网（`docs/index.html`、`docs/images/*.png`）**：
+  - 新增 7 张基于最新真实前端界面渲染的脱敏高清实拍图（多云双栏、0-API 本地海报墙、STRM 与 Emby 16:9 媒体库墙、防封备份计划、系统任务中心、官方 MediaInfo 跨云洗版对比、实时控制台），官网全面升级为交互式实拍画廊与灯箱大图预览。
+
+> **测试覆盖**：合入并新增 `tests/test_configpack.py`（恢复加固用例）、`tests/test_emby_queue.py`、`tests/test_backup_move_cleanup.py`、`tests/test_backup_fs_ops_finalize.py` 与 `tests/test_perf_batch_small_and_makedirs.py`，零 SQLite Schema 版本变更（保持 `v10` 向后兼容）。
+
+---
+
 ## [v0.12.12] - 2026-12-29
 
 ### 核心亮点：全面支持 115「星标文件」官方同步与拓展（主副号独立索引、多视图/双栏/快捷键一键星标与本地筛选搜索）、统一自然排序与简体中文拼音序、消除目录预热完成后列表突然跳序防误点

@@ -13,23 +13,50 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
-from api115 import BatchFatalError, BudgetExceededError, P115ApiClient
+from api115 import BatchFatalError, BudgetExceededError, CallAbortedError, P115ApiClient
 
 from ..core.fsutil import FilePerms, atomic_write_bytes
 from .remote import RemoteFile
 
 
-def download_verified(api: P115ApiClient, rf: RemoteFile) -> tuple[Optional[bytes], str]:
-    """经 read_small_file 拉取非空小文件并校验长度与 sha1；返回 (data | None, detail)。"""
+_SMALL_BATCH_MAX_BYTES = P115ApiClient.SMALL_FILE_BATCH_MAX_BYTES
+
+
+def download_verified(
+    api: P115ApiClient,
+    rf: RemoteFile,
+    *,
+    prefetched_url: Optional[str] = None,
+    on_fast_result: Optional[Callable[[bool], None]] = None,
+) -> tuple[Optional[bytes], str]:
+    """拉取非空小文件并严格校验长度与 sha1（支持 <=50MB 预取直链加速，任一不匹配自动回退常规单文件拉取）。"""
+    if prefetched_url and 0 < rf.size <= _SMALL_BATCH_MAX_BYTES and len(rf.sha1) == 40:
+        read_fn = getattr(api, "read_url_bytes", None)
+        if callable(read_fn):
+            try:
+                fast_data = read_fn(prefetched_url, max_bytes=rf.size)
+                if fast_data and len(fast_data) == rf.size:
+                    if hashlib.sha1(fast_data).hexdigest().upper() == rf.sha1:
+                        if on_fast_result is not None:
+                            on_fast_result(True)
+                        return fast_data, "ok"
+            except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                raise
+            except Exception:
+                pass
+            if on_fast_result is not None:
+                on_fast_result(False)
+
     if not rf.pickcode:
         return None, "missing_pickcode"
 
     try:
         data = api.read_small_file(rf.pickcode, max_bytes=rf.size)
-    except (BudgetExceededError, BatchFatalError):
+    except (BudgetExceededError, BatchFatalError, CallAbortedError):
         raise
     except Exception as exc:
         return None, f"download_error:{type(exc).__name__}:{exc}"
@@ -55,6 +82,8 @@ def fetch_subtitle(
     *,
     fsync: bool = False,
     perms: Optional[FilePerms] = None,
+    prefetched_url: Optional[str] = None,
+    on_fast_result: Optional[Callable[[bool], None]] = None,
 ) -> tuple[bool, Optional[os.stat_result], str]:
     """
     拉取单个外挂字幕并原子写入 dst_path。
@@ -67,7 +96,10 @@ def fetch_subtitle(
         except OSError as exc:
             return False, None, f"write_empty_failed:{type(exc).__name__}:{exc}"
 
-    data, detail = download_verified(api, rf)
+    if prefetched_url:
+        data, detail = download_verified(api, rf, prefetched_url=prefetched_url, on_fast_result=on_fast_result)
+    else:
+        data, detail = download_verified(api, rf)
     if data is None:
         return False, None, detail
 

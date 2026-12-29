@@ -13,11 +13,11 @@ from ..core.db import fs_ops_add, transaction
 
 
 def _write_with_retry(conn: sqlite3.Connection, db_lock: threading.Lock, write: Callable[[], None]) -> None:
-    for delay in (0.05, 0.15, None):
+    for delay in (0.25, 0.75, None):
         try:
             with db_lock:
                 busy_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-                conn.execute(f"PRAGMA busy_timeout={min(busy_timeout, 100)}")
+                conn.execute(f"PRAGMA busy_timeout={min(busy_timeout, 2500)}")
                 try:
                     with transaction(conn):
                         write()

@@ -185,8 +185,9 @@ class LocalStorageDriver:
                         continue
                     try:
                         is_d = ent.is_dir(follow_symlinks=True)
-                        st = ent.stat(follow_symlinks=True)
                         is_l = ent.is_symlink() or getattr(ent, "is_junction", bool)()
+                        # Windows 上 DirEntry.stat() 的 st_dev/st_ino 恒为 0，与 os.stat() 不一致，常规文件统一取 os.stat
+                        st = os.stat(ent.path) if (os.name == "nt" and not is_d and not is_l) else ent.stat(follow_symlinks=True)
                     except OSError:
                         self.skipped_entries += 1
                         continue
