@@ -368,7 +368,7 @@ class FastFileTreeAndPoolTests(unittest.TestCase):
         self.assertIn("user-agent", h2_lower)
 
     def test_read_small_file_fallback_verifies_sha1_even_when_file_size_zero(self) -> None:
-        api = P115ApiClient(gate=P115Gate(rate=0.0, max_calls=0))
+        api = object.__new__(P115ApiClient)
         good_raw = b"subtitle-content-ok"
         bad_raw = b"<html>error page</html>"
         good_sha = hashlib.sha1(good_raw).hexdigest().upper()

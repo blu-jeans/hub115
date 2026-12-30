@@ -9,15 +9,34 @@ from pathlib import Path
 from unittest import mock
 
 from hub115.clouds.p115.registry import P115ExtraAccountRegistry, P115ExtraError
-from hub115.core.config import HubConfig
+from hub115.core.config import (
+    DEFAULT_VIDEO_EXTS,
+    AccountCfg,
+    EmbyCfg,
+    FilterCfg,
+    HubConfig,
+    LifeCfg,
+    ProxyCfg,
+    SafetyCfg,
+    SubtitleCfg,
+)
 from hub115.vault import Vault
 
 
 def _make_cfg(tmp: Path) -> HubConfig:
     return HubConfig(
         config_path=tmp / "config.json",
+        base_url="http://127.0.0.1:8098",
         db_path=tmp / "data" / "hub115.db",
         log_dir=tmp / "logs",
+        account=AccountCfg(),
+        filters=FilterCfg(video_exts=frozenset(DEFAULT_VIDEO_EXTS)),
+        subtitles=SubtitleCfg(enabled=False, exts=frozenset()),
+        safety=SafetyCfg(),
+        emby=EmbyCfg(),
+        life=LifeCfg(),
+        proxy=ProxyCfg(),
+        mappings=(),
     )
 
 
