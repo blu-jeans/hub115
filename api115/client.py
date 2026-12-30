@@ -65,7 +65,7 @@ from .life import (
 from .oss import DEFAULT_OSS_ENDPOINT, OssError, OssToken, normalize_oss_endpoint, parse_oss_expiration
 from .pickcode import to_id
 from .ratelimit import P115Gate
-from .transport import NativeCookieClient, NativeOpenClient, P115URL, download_range_bytes
+from .transport import NativeCookieClient, NativeOpenClient, P115URL, download_range_bytes, download_url_bytes
 from .utils import (
     COOKIE_EXPIRED_PAT,
     DIR_EXISTS_PAT,
@@ -87,6 +87,16 @@ OPEN_MOVE_CHUNK = 50_000
 OPEN_DELETE_CHUNK = 200
 DEFAULT_FILES_PAGE_SIZE = 1150
 DEFAULT_FOLDERS_PAGE_SIZE = 5000
+
+_VIDEO_PLAY_EXTS: frozenset[str] = frozenset({
+    ".mkv", ".mp4", ".ts", ".m2ts", ".mts", ".mov", ".avi", ".wmv",
+    ".flv", ".webm", ".rmvb", ".rm", ".m4v", ".mpg", ".mpeg", ".vob",
+    ".3gp", ".f4v", ".asf", ".ogm", ".divx", ".wtv",
+})
+_AUDIO_PLAY_EXTS: frozenset[str] = frozenset({
+    ".flac", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".alac",
+    ".ape", ".wma", ".dsf", ".dff", ".wv", ".aiff", ".aif", ".mka",
+})
 
 
 def _business_error(message: str, resp: Mapping[str, Any]) -> BatchError:
@@ -1329,6 +1339,236 @@ class P115ApiClient:
                 time.sleep(sleep_s)
         return out_dirs
 
+    def list_files_fast(
+        self,
+        root_cid: str,
+        *,
+        page_size: int = DEFAULT_FOLDERS_PAGE_SIZE,
+        include_sha1: bool = True,
+        page_sleep: float = 0.0,
+        should_abort: Optional[Callable[[], bool]] = None,
+        max_items: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """
+        高速平铺拉取 root_cid 下全部文件骨架（5,000 文件/页，无深分页衰减，不含文件名与 mtime）：
+          - include_sha1=True 走 os_windows ECDH 通道，直接自带 40 位 sha1 + size + pickcode + pid；
+          - 若 root_cid == '0'，先列出根下直接文件与顶层子目录再逐棵子树并发友好拉取；
+          - 返回 (files, reported_count)，每项含 {id, parent_id, pickcode, size, sha1, is_dir}。
+        """
+        cid_s = str(root_cid or "0").strip()
+        eff_app = "os_windows" if include_sha1 else "chrome"
+        if cid_s == "0":
+            top_items = self.list_dir_children("0", dirs_only=False)
+            out_all: list[dict[str, Any]] = []
+            seen_all: set[str] = set()
+            rep_total = 0
+            top_dirs: list[str] = []
+            for it in top_items:
+                if it.get("is_dir"):
+                    if it.get("id"):
+                        top_dirs.append(str(it["id"]))
+                else:
+                    fid = str(it.get("id") or "").strip()
+                    if fid and fid not in seen_all:
+                        seen_all.add(fid)
+                        out_all.append({
+                            "id": fid,
+                            "parent_id": "0",
+                            "pickcode": str(it.get("pickcode") or ""),
+                            "size": max(0, parse_int_safe(it.get("size"), 0)),
+                            "sha1": str(it.get("sha1") or "").strip().upper(),
+                            "is_dir": False,
+                        })
+                        rep_total += 1
+            for dcid in top_dirs:
+                if should_abort is not None and should_abort():
+                    break
+                sub_files, sub_rep = self.list_files_fast(
+                    dcid,
+                    page_size=page_size,
+                    include_sha1=include_sha1,
+                    page_sleep=page_sleep,
+                    should_abort=should_abort,
+                    max_items=max_items,
+                )
+                rep_total += sub_rep
+                for f in sub_files:
+                    fid = f["id"]
+                    if fid not in seen_all:
+                        seen_all.add(fid)
+                        out_all.append(f)
+                if max_items > 0 and len(out_all) >= max_items:
+                    break
+            return out_all, rep_total
+
+        pickcode = self.cookie_client.to_pickcode(int(cid_s))
+        out_files: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        page = 1
+        reported_count = 0
+        sleep_s = max(0.0, float(page_sleep or 0.0))
+        cap = max(0, int(max_items or 0))
+        step = max(1, min(int(page_size or DEFAULT_FOLDERS_PAGE_SIZE), 5000))
+
+        while True:
+            if should_abort is not None and should_abort():
+                break
+            payload = {"pickcode": pickcode, "page": page, "per_page": step}
+            resp = self._call_cookie(
+                "download_files_app",
+                lambda c: c.download_files_app,
+                payload,
+                app=eff_app,
+                idempotent=True,
+            )
+            data = resp.get("data") or {}
+            lst = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
+            if isinstance(data, Mapping):
+                reported_count += parse_int_safe(data.get("count"), len(lst))
+            if not lst:
+                break
+            for raw in lst:
+                if not isinstance(raw, Mapping):
+                    continue
+                pc = str(raw.get("pc") or raw.get("pick_code") or "").strip()
+                if not pc:
+                    continue
+                try:
+                    fid = str(to_id(pc))
+                except Exception:
+                    continue
+                if not fid or fid in seen:
+                    continue
+                seen.add(fid)
+                out_files.append({
+                    "id": fid,
+                    "parent_id": str(raw.get("pid") or raw.get("parent_id") or cid_s).strip(),
+                    "pickcode": pc,
+                    "size": max(0, parse_int_safe(raw.get("fs") or raw.get("file_size"), 0)),
+                    "sha1": str(raw.get("sha1") or "").strip().upper(),
+                    "is_dir": False,
+                })
+            if cap > 0 and len(out_files) >= cap:
+                break
+            has_next = bool(data.get("has_next_page")) if isinstance(data, Mapping) else False
+            page_cnt = parse_int_safe(data.get("page_count"), 0) if isinstance(data, Mapping) else 0
+            if page_cnt > 0:
+                if page >= page_cnt:
+                    break
+            elif not has_next and len(lst) < step:
+                break
+            page += 1
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+        return out_files, reported_count
+
+    def skim_file_names(
+        self,
+        file_ids: Iterable[int | str],
+        *,
+        chunk_size: int = 10000,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, dict[str, Any]]:
+        """按 file_id 批量查询实时文件名与元数据（POST /files/file，单批最多 10,000；大批次缺项时按 1,000 小批补查一次）。"""
+        ids = dedupe_ids(file_ids)
+        if not ids:
+            return {}
+        step = max(1, min(int(chunk_size or 10000), 10000))
+        out: dict[str, dict[str, Any]] = {}
+
+        def _fetch(part: list[str]) -> None:
+            resp = self._call_cookie(
+                "fs_file_skim",
+                lambda c: c.fs_file_skim,
+                part,
+                idempotent=True,
+            )
+            for raw in (resp.get("data") or []):
+                if not isinstance(raw, Mapping):
+                    continue
+                fid = str(raw.get("file_id") or raw.get("fid") or "").strip()
+                fname = str(raw.get("file_name") or raw.get("fn") or "")
+                if not fid or not fname:
+                    continue
+                out[fid] = {
+                    "id": fid,
+                    "name": fname,
+                    "pickcode": str(raw.get("pick_code") or raw.get("pc") or "").strip(),
+                    "sha1": str(raw.get("sha1") or "").strip().upper(),
+                    "size": max(0, parse_int_safe(raw.get("file_size") or raw.get("fs"), 0)),
+                }
+
+        for part in chunked(ids, step):
+            if should_abort is not None and should_abort():
+                break
+            _fetch(part)
+            if len(part) > 1000:
+                miss = [x for x in part if x not in out]
+                # 大批次若被服务端截断，缺失项按 1,000 小批补查一次（真正已删除的文件仍会缺失，交由调用方判定）
+                for sub in chunked(miss, 1000):
+                    if should_abort is not None and should_abort():
+                        break
+                    _fetch(sub)
+        return out
+
+    def list_files_flat_fast(
+        self,
+        cid: str,
+        *,
+        expect_min: int = 0,
+        known_mtime: Optional[Mapping[str, tuple[int, str, int]]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """
+        高速平铺拉取目录下全部文件（含实时文件名），返回 (files, reported_count)：
+          - 文件骨架 5,000/页（自带 sha1/size/pickcode/parent_id），文件名按 10,000/批补齐；
+          - 严格完整性：实得数量必须 >= max(expect_min, 接口 count) 且每个文件都补到名字，否则抛 BatchError 交由调用方回退；
+          - 接口不含修改时间：known_mtime（按 fid 或 pickcode 索引的 (size, sha1, mtime)）内容一致时沿用，其余为 0。
+        """
+        cid_s = str(cid or "0").strip() or "0"
+        if cid_s == "0":
+            raise ValueError("list_files_flat_fast 不支持根目录")
+        fast_raw, rep = self.list_files_fast(cid_s, include_sha1=True, should_abort=should_abort)
+        if should_abort is not None and should_abort():
+            raise CallAbortedError("已按暂停/终止指令停下")
+        need = max(int(expect_min or 0), int(rep or 0))
+        if len(fast_raw) < need:
+            raise BatchError(f"高速列文件不完整（实得 {len(fast_raw)} / 期望至少 {need}）")
+        if not fast_raw:
+            return [], 0
+        skim = self.skim_file_names([f["id"] for f in fast_raw], should_abort=should_abort)
+        if should_abort is not None and should_abort():
+            raise CallAbortedError("已按暂停/终止指令停下")
+        out: list[dict[str, Any]] = []
+        missing = 0
+        for f in fast_raw:
+            fid = str(f["id"])
+            sk = skim.get(fid)
+            if sk is None or not sk.get("name"):
+                missing += 1
+                continue
+            sz = int(f.get("size") or sk.get("size") or 0)
+            sha = str(f.get("sha1") or sk.get("sha1") or "").strip().upper()
+            pc = str(f.get("pickcode") or sk.get("pickcode") or "")
+            mt = 0
+            if known_mtime:
+                prev = known_mtime.get(fid) or (known_mtime.get(pc) if pc else None)
+                if prev is not None and int(prev[0]) == sz and (not sha or str(prev[1] or "").upper() == sha):
+                    mt = max(0, int(prev[2] or 0))
+            out.append({
+                "id": fid,
+                "parent_id": str(f.get("parent_id") or ""),
+                "name": str(sk["name"]),
+                "size": sz,
+                "sha1": sha,
+                "pickcode": pc,
+                "mtime": mt,
+                "is_dir": False,
+            })
+        if missing:
+            raise BatchError(f"高速列文件补名存在缺失（{missing}/{len(fast_raw)}）")
+        return out, max(need, len(out))
+
     # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（优先 OpenAPI 单次多级，回退 Cookie/逐级）
 
     def upload_makedirs(self, rel_path: str, *, pid: str = "0") -> str:
@@ -1984,9 +2224,164 @@ class P115ApiClient:
                     return P115URL(str(v["url"]["url"]).strip(), pickcode=pc)
         return P115URL(str(url_obj or "").strip(), pickcode=pc)
 
+    def get_video_download_url(
+        self,
+        pickcode: str,
+        *,
+        user_agent: Optional[str] = None,
+    ) -> P115URL:
+        """获取视频原画直链（local=1, c=0 单文件不限并发打开，防随机拖动报 403），优先官方 OpenAPI。"""
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise ValueError("get_video_download_url 需要非空 pickcode")
+        if self.has_open:
+            try:
+                resp = self._call_open(
+                    "download_url_video_open",
+                    lambda c: c.download_url_video_open,
+                    pc,
+                    user_agent=user_agent,
+                )
+            except BatchError:
+                if self.has_open:
+                    raise
+                resp = self._call_cookie(
+                    "download_url_video",
+                    lambda c: c.download_url_video,
+                    pc,
+                    user_agent=user_agent,
+                )
+        else:
+            resp = self._call_cookie(
+                "download_url_video",
+                lambda c: c.download_url_video,
+                pc,
+                user_agent=user_agent,
+            )
+        url_obj = resp.get("data") if isinstance(resp, dict) else resp
+        if isinstance(url_obj, P115URL):
+            return url_obj
+        return P115URL(str(url_obj or "").strip(), pickcode=pc)
+
+    def get_music_download_url(self, pickcode: str) -> P115URL:
+        """获取音频原音直链（c=4 且不锁 UA / Cookie；需 Cookie 通道）。"""
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise ValueError("get_music_download_url 需要非空 pickcode")
+        resp = self._call_cookie(
+            "download_url_music",
+            lambda c: c.download_url_music,
+            pc,
+            idempotent=True,
+        )
+        url_obj = resp.get("data") if isinstance(resp, dict) else resp
+        if isinstance(url_obj, P115URL):
+            return url_obj
+        return P115URL(str(url_obj or "").strip(), pickcode=pc)
+
+    def get_play_download_url(
+        self,
+        pickcode: str,
+        *,
+        user_agent: Optional[str] = None,
+        file_name: str = "",
+        ext: str = "",
+        strict: bool = True,
+    ) -> P115URL:
+        """
+        播放场景智能原画直链获取：
+          - 视频格式优先走 /open/video/play?local=1（Cookie 降级 video/play local=1），返回 c=0 无损原画直链；
+          - 音频格式优先走 /files/music（Cookie 可用时），返回 c=4 免 UA/Cookie 原音直链；
+          - 遇到非音视频格式（如 .iso）或非致命业务错误时，自动静默回退常规 get_download_url()。
+        """
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise ValueError("get_play_download_url 需要非空 pickcode")
+        eff_ext = str(ext or "").strip().lower()
+        if not eff_ext and file_name:
+            eff_ext = extract_file_ext(file_name).lower()
+        if eff_ext and not eff_ext.startswith("."):
+            eff_ext = "." + eff_ext
+
+        if eff_ext in _AUDIO_PLAY_EXTS:
+            cc = getattr(self, "cookie_client", None)
+            if cc is not None and getattr(cc, "cookies_str", ""):
+                try:
+                    u = self.get_music_download_url(pc)
+                    if str(u).startswith(("http://", "https://")):
+                        return u
+                except (BudgetExceededError, BatchFatalError, CallAbortedError, IsADirectoryError):
+                    raise
+                except Exception as exc:
+                    if RISK_PAT.search(str(exc)):
+                        raise
+            return self.get_download_url(pc, user_agent=user_agent, strict=strict)
+
+        if eff_ext in _VIDEO_PLAY_EXTS or (not eff_ext and not file_name):
+            skip_map = getattr(self, "_video_play_skip_until", None)
+            now_m = time.monotonic()
+            if isinstance(skip_map, dict) and float(skip_map.get(pc, 0.0)) > now_m:
+                return self.get_download_url(pc, user_agent=user_agent, strict=strict)
+            try:
+                u = self.get_video_download_url(pc, user_agent=user_agent)
+                if str(u).startswith(("http://", "https://")):
+                    return u
+            except (BudgetExceededError, BatchFatalError, CallAbortedError, IsADirectoryError):
+                raise
+            except Exception as exc:
+                if RISK_PAT.search(str(exc)):
+                    raise
+                if not isinstance(skip_map, dict):
+                    skip_map = {}
+                    self._video_play_skip_until = skip_map
+                if len(skip_map) >= 1024:
+                    skip_map.clear()
+                skip_map[pc] = now_m + 600.0
+            return self.get_download_url(pc, user_agent=user_agent, strict=strict)
+
+        return self.get_download_url(pc, user_agent=user_agent, strict=strict)
+
     SMALL_FILE_BATCH_MAX_BYTES = 50 * 1024 * 1024
+    SMALL_FILE_WEB_MAX_BYTES = 200 * 1024 * 1024
     SMALL_FILE_BATCH_SIZE = 50
     _SMALL_URL_COOLDOWN_SEC = 300.0
+
+    def get_small_file_web_url(
+        self,
+        pickcode: str,
+        *,
+        user_agent: Optional[str] = None,
+    ) -> Optional[P115URL]:
+        """获取 <=200MB 小文件免 Cookie 备用直链（需 Cookie 通道；命中风控自动冷却熔断）。"""
+        pc = str(pickcode or "").strip()
+        if not pc:
+            return None
+        cc = getattr(self, "cookie_client", None)
+        if cc is None or not getattr(cc, "cookies_str", ""):
+            return None
+        if float(getattr(self, "_small_web_disabled_until", 0.0)) > time.monotonic():
+            return None
+        try:
+            resp = self._call_cookie(
+                "download_url_web_local",
+                lambda c: c.download_url_web_local,
+                pc,
+                user_agent=user_agent,
+                idempotent=True,
+            )
+        except (BudgetExceededError, BatchFatalError, CallAbortedError):
+            raise
+        except Exception as exc:
+            if RISK_PAT.search(str(exc)):
+                self._small_web_disabled_until = time.monotonic() + self._SMALL_URL_COOLDOWN_SEC
+            return None
+        url_obj = resp.get("data") if isinstance(resp, dict) else resp
+        if isinstance(url_obj, P115URL) and str(url_obj).startswith(("http://", "https://")):
+            return url_obj
+        u_s = str(url_obj or "").strip()
+        if u_s.startswith(("http://", "https://")):
+            return P115URL(u_s, pickcode=pc, headers={"user-agent": user_agent or "Mozilla/5.0"})
+        return None
 
     def batch_small_file_urls(self, sha1s: Iterable[str], *, batch_size: int = SMALL_FILE_BATCH_SIZE) -> dict[str, str]:
         """批量预取 <=50MB 小文件直链（需 Cookie 通道）；命中风控或异常立即熔断本轮批量通道并交给上层常规回退。"""
@@ -2040,14 +2435,16 @@ class P115ApiClient:
         max_bytes: int,
         headers: Optional[Mapping[str, str]] = None,
         timeout: float = 20.0,
+        hard_limit: Optional[int] = None,
     ) -> bytes:
-        """从给定直链读取小文件字节（硬上限 50MB，最多读 max_bytes + 1 以便上层识别超长响应，遵守门控中止/冷却）。"""
+        """经 CDN Keep-Alive 连接池读取小文件字节（默认硬上限 50MB，可显式放宽至 200MB；最多读 max_bytes + 1 识别超长）。"""
         url_str = str(url or "").strip()
         if not url_str or not url_str.startswith(("http://", "https://")):
             return b""
         want = int(max_bytes)
-        if want <= 0 or want > self.SMALL_FILE_BATCH_MAX_BYTES:
-            raise ValueError(f"read_url_bytes 仅支持 1..{self.SMALL_FILE_BATCH_MAX_BYTES} 字节: {want}")
+        cap_lim = self.SMALL_FILE_BATCH_MAX_BYTES if hard_limit is None else min(int(hard_limit), self.SMALL_FILE_WEB_MAX_BYTES)
+        if want <= 0 or want > cap_lim:
+            raise ValueError(f"read_url_bytes 仅支持 1..{cap_lim} 字节: {want}")
         gate = getattr(self, "gate", None)
         if gate is not None:
             chk = getattr(gate, "check_abort", None)
@@ -2060,28 +2457,111 @@ class P115ApiClient:
         if isinstance(headers, Mapping):
             for k, v in headers.items():
                 hdrs[str(k)] = str(v)
-        req = urllib.request.Request(url_str, headers=hdrs)
-        limit = want + 1
-        with urllib.request.urlopen(req, timeout=float(timeout)) as http_resp:
-            return http_resp.read(limit)
+        return download_url_bytes(url_str, max_bytes=want + 1, headers=hdrs, timeout=float(timeout))
 
-    def read_small_file(self, pickcode: str, max_bytes: int = 65536) -> bytes:
-        """按需获取直链并 Range GET 读取小文件（如 NFO/字幕），优先官方 OpenAPI download_url_open。"""
+    _NOT_FOUND_SMALL_ERRNOS = frozenset({"20018", "50003", "50028"})
+
+    @classmethod
+    def _is_not_found_small_error(cls, exc: Exception) -> bool:
+        if isinstance(exc, FileNotFoundError):
+            return True
+        errno = str(getattr(exc, "errno", "") or "").strip()
+        if errno in cls._NOT_FOUND_SMALL_ERRNOS:
+            return True
+        msg = str(exc)
+        return any(tok in msg for tok in ("20018", "50003", "50028", "文件不存在", "已删除"))
+
+    def read_small_file(
+        self,
+        pickcode: str,
+        max_bytes: int = 65536,
+        *,
+        sha1: str = "",
+        file_size: int = 0,
+        allow_fallback: bool = True,
+    ) -> bytes:
+        """按需获取直链并经 CDN Keep-Alive 连接池 Range GET 读取小文件（allow_fallback=True 时对非缺失异常自动两级救活）。"""
         pc = str(pickcode or "").strip()
         if not pc:
             return b""
-        url_obj = self.get_download_url(pc, strict=True)
-        url_str = str(url_obj or "").strip()
-        if not url_str or not url_str.startswith(("http://", "https://")):
-            return b""
-        headers = {"Range": f"bytes=0-{max(1, int(max_bytes)) - 1}"}
-        extra_h = getattr(url_obj, "headers", None)
-        if isinstance(extra_h, Mapping):
-            for k, v in extra_h.items():
-                headers.setdefault(str(k), str(v))
-        req = urllib.request.Request(url_str, headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as http_resp:
-            return http_resp.read(max_bytes)
+        want = max(1, int(max_bytes))
+        primary_err: Optional[Exception] = None
+        try:
+            url_obj = self.get_download_url(pc, strict=True)
+            url_str = str(url_obj or "").strip()
+            if not url_str or not url_str.startswith(("http://", "https://")):
+                return b""
+            extra_h = getattr(url_obj, "headers", None)
+            hdrs = dict(extra_h) if isinstance(extra_h, Mapping) else None
+            return download_url_bytes(
+                url_str,
+                max_bytes=want,
+                headers=hdrs,
+                timeout=20.0,
+                byte_range=f"0-{want - 1}",
+            )
+        except (BudgetExceededError, BatchFatalError, CallAbortedError, IsADirectoryError):
+            raise
+        except Exception as exc:
+            if RISK_PAT.search(str(exc)) or not allow_fallback or self._is_not_found_small_error(exc):
+                raise
+            primary_err = exc
+
+        # 两级自动救活（应对常规取链受限或异常；仅在 Cookie 可用时静默尝试）
+        eff_size = int(file_size or 0) or want
+        sha_u = str(sha1 or "").strip().upper()
+        if len(sha_u) == 40 and 0 < eff_size <= self.SMALL_FILE_BATCH_MAX_BYTES:
+            try:
+                u_map = self.batch_small_file_urls([sha_u], batch_size=1)
+                u_fast = u_map.get(sha_u)
+                if u_fast:
+                    data1 = download_url_bytes(
+                        u_fast,
+                        max_bytes=want,
+                        timeout=20.0,
+                        byte_range=(None if (file_size > 0 and want >= file_size) else f"0-{want - 1}"),
+                    )
+                    if data1:
+                        if file_size > 0 and want >= file_size:
+                            if len(data1) == file_size and hashlib.sha1(data1).hexdigest().upper() == sha_u:
+                                return data1
+                        elif file_size <= 0:
+                            if hashlib.sha1(data1).hexdigest().upper() == sha_u:
+                                return data1
+                        else:
+                            return data1
+            except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                raise
+            except Exception:
+                pass
+
+        if 0 < eff_size <= self.SMALL_FILE_WEB_MAX_BYTES:
+            try:
+                u_web = self.get_small_file_web_url(pc)
+                if u_web is not None and str(u_web).startswith(("http://", "https://")):
+                    data2 = download_url_bytes(
+                        str(u_web),
+                        max_bytes=want,
+                        headers=getattr(u_web, "headers", None),
+                        timeout=20.0,
+                        byte_range=f"0-{want - 1}",
+                    )
+                    if data2:
+                        if file_size > 0 and want >= file_size and len(sha_u) == 40:
+                            if len(data2) == file_size and hashlib.sha1(data2).hexdigest().upper() == sha_u:
+                                return data2
+                        elif file_size <= 0 and len(sha_u) == 40:
+                            if hashlib.sha1(data2).hexdigest().upper() == sha_u:
+                                return data2
+                        else:
+                            return data2
+            except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                raise
+            except Exception:
+                pass
+
+        assert primary_err is not None
+        raise primary_err
 
     def get_user_info(self) -> dict[str, Any]:
         """获取账号空间与会员信息（优先官方 OpenAPI user_info_open）。"""

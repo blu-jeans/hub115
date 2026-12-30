@@ -9,7 +9,9 @@ Emby 协议适配层：
 
 from __future__ import annotations
 
+import atexit
 import base64
+import io
 import json
 import re
 import threading
@@ -17,9 +19,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+from api115.transport import KeepAlivePool
 
 from ..core.config import HubConfig
 from ..core.contracts import MasterFileRef, ParsedStrmPath
@@ -42,6 +47,11 @@ def is_valid_emby_guid(value: str) -> bool:
 def _norm_guid(value: str) -> str:
     return str(value or "").strip().lower().replace("-", "")
 
+_AUDIO_EXTS: frozenset[str] = frozenset({
+    ".flac", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".alac",
+    ".ape", ".wma", ".dsf", ".dff", ".wv", ".aiff", ".aif", ".mka",
+})
+
 _EXT_MIME: dict[str, str] = {
     ".mkv": "video/x-matroska",
     ".mp4": "video/mp4",
@@ -56,6 +66,22 @@ _EXT_MIME: dict[str, str] = {
     ".mpg": "video/mpeg",
     ".mpeg": "video/mpeg",
     ".iso": "application/octet-stream",
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".alac": "audio/mp4",
+    ".ape": "audio/x-ape",
+    ".wma": "audio/x-ms-wma",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+    ".dsf": "audio/dsf",
+    ".dff": "audio/dff",
+    ".wv": "audio/wavpack",
+    ".mka": "audio/x-matroska",
 }
 
 
@@ -128,6 +154,13 @@ class EmbyBridge:
         self._source_cache: OrderedDict[tuple[str, str], tuple[Any, float]] = OrderedDict()
         # 已知多版本 item_id -> expires_mono（避免 Path-only 补查回写默认键）
         self._multi_source_items: OrderedDict[str, float] = OrderedDict()
+        # Emby API Keep-Alive 长连接池（使用弱引用注册退出清理，避免测试多实例常驻引用）
+        self._http_pool = KeepAlivePool(max_idle=8, idle_ttl=30.0)
+        pool_ref = weakref.ref(self._http_pool)
+        atexit.register(lambda r=pool_ref: (p := r()) is not None and p.clear())
+
+    def close(self) -> None:
+        self._http_pool.clear()
 
     @property
     def emby_url(self) -> str:
@@ -173,6 +206,34 @@ class EmbyBridge:
         return None
 
     # ---------------------------------------------------------------- Emby HTTP 工具
+    def _emby_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: Optional[bytes] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: float = 10.0,
+        max_bytes: Optional[int] = None,
+        reuse: bool = True,
+    ) -> tuple[int, Any, bytes]:
+        req_hdrs: dict[str, str] = {"Connection": "keep-alive"}
+        if headers:
+            req_hdrs.update({str(k): str(v) for k, v in headers.items() if v is not None})
+        status, reason, resp_headers, raw = self._http_pool.send_bounded(
+            method,
+            url,
+            body=data,
+            headers=req_hdrs,
+            timeout=float(timeout),
+            max_bytes=max_bytes,
+            reuse=reuse,
+            follow_redirects=2,
+        )
+        if status >= 300:
+            raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(raw))
+        return status, resp_headers, raw
+
     def _emby_json(
         self,
         path: str,
@@ -195,10 +256,15 @@ class EmbyBridge:
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             hdrs["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            return json.loads(raw.decode("utf-8")) if raw else {}
+        _st, _rh, raw = self._emby_request(
+            method,
+            url,
+            data=data,
+            headers=hdrs,
+            timeout=timeout,
+            reuse=(method.upper() in ("GET", "HEAD")),
+        )
+        return json.loads(raw.decode("utf-8")) if raw else {}
 
     def authenticate_by_name(self, username: str, password: str) -> tuple[str, str, str]:
         """调用本地 Emby /emby/Users/AuthenticateByName 校验已有账号密码，返回 (user_id, user_name, access_token)。"""
@@ -258,12 +324,12 @@ class EmbyBridge:
         hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
         if self.emby_api_key:
             hdrs["X-Emby-Token"] = self.emby_api_key
-        req = urllib.request.Request(url, headers=hdrs, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                data = resp.read(2 * 1024 * 1024)
-                ctype = resp.headers.get("Content-Type") or "image/jpeg"
-                return (data, ctype) if data else None
+            _st, resp_hdrs, data = self._emby_request(
+                "GET", url, headers=hdrs, timeout=8.0, max_bytes=2 * 1024 * 1024, reuse=True
+            )
+            ctype = (resp_hdrs.get("Content-Type") if resp_hdrs is not None else None) or "image/jpeg"
+            return (data, ctype) if data else None
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 204):
                 return None
@@ -287,19 +353,19 @@ class EmbyBridge:
             ctype = "image/jpeg"
         b64_body = base64.b64encode(image_bytes)
         url = f"{self.emby_url}/emby/Users/{urllib.parse.quote(uid)}/Images/Primary"
-        req = urllib.request.Request(
-            url,
-            data=b64_body,
-            headers={
-                "Content-Type": ctype,
-                "X-Emby-Token": self.emby_api_key,
-                "Content-Length": str(len(b64_body)),
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                resp.read()
+            self._emby_request(
+                "POST",
+                url,
+                data=b64_body,
+                headers={
+                    "Content-Type": ctype,
+                    "X-Emby-Token": self.emby_api_key,
+                    "Content-Length": str(len(b64_body)),
+                },
+                timeout=15.0,
+                reuse=False,
+            )
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -316,10 +382,8 @@ class EmbyBridge:
         if not self.emby_api_key:
             raise RuntimeError("请先在「系统设置」配置 Emby API Key 后再修改头像")
         url = f"{self.emby_url}/emby/Users/{urllib.parse.quote(uid)}/Images/Primary"
-        req = urllib.request.Request(url, headers={"X-Emby-Token": self.emby_api_key}, method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                resp.read()
+            self._emby_request("DELETE", url, headers={"X-Emby-Token": self.emby_api_key}, timeout=10.0, reuse=False)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return
@@ -422,10 +486,8 @@ class EmbyBridge:
         if not self.emby_api_key:
             raise RuntimeError("请先在「系统设置」配置 Emby API Key")
         url = f"{self.emby_url}/emby/Users/{urllib.parse.quote(uid)}"
-        req = urllib.request.Request(url, headers={"X-Emby-Token": self.emby_api_key}, method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                resp.read()
+            self._emby_request("DELETE", url, headers={"X-Emby-Token": self.emby_api_key}, timeout=10.0, reuse=False)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return
@@ -472,12 +534,12 @@ class EmbyBridge:
         hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
         if self.emby_api_key:
             hdrs["X-Emby-Token"] = self.emby_api_key
-        req = urllib.request.Request(url, headers=hdrs, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                data = resp.read(3 * 1024 * 1024)
-                ctype = resp.headers.get("Content-Type") or "image/jpeg"
-                return (data, ctype) if data else None
+            _st, resp_hdrs, data = self._emby_request(
+                "GET", url, headers=hdrs, timeout=8.0, max_bytes=3 * 1024 * 1024, reuse=True
+            )
+            ctype = (resp_hdrs.get("Content-Type") if resp_hdrs is not None else None) or "image/jpeg"
+            return (data, ctype) if data else None
         except Exception:
             return None
 
@@ -489,10 +551,10 @@ class EmbyBridge:
         if not self.emby_api_key:
             raise RuntimeError("请先在「系统设置」配置 Emby API Key")
         url = f"{self.emby_url}/emby/Items/{urllib.parse.quote(iid)}/Refresh?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default&ReplaceAllImages=false&ReplaceAllMetadata=false"
-        req = urllib.request.Request(url, data=b"", headers={"X-Emby-Token": self.emby_api_key}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                resp.read()
+            self._emby_request(
+                "POST", url, data=b"", headers={"X-Emby-Token": self.emby_api_key}, timeout=10.0, reuse=False
+            )
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"触发 Emby 媒体库刷新失败 (HTTP {exc.code})") from exc
 
@@ -844,8 +906,15 @@ class EmbyBridge:
                     eff_uid = cand
             if eff_uid:
                 qs_parts.append(f"UserId={urllib.parse.quote(eff_uid, safe='')}")
-            # 严格遵循 Emby 原生规范：DirectStreamUrl 不带 /emby 前缀（由客户端自动拼接 /emby，避免 SenPlayer 拼出 /emby/emby/）
-            direct_url = f"/Videos/{urllib.parse.quote(item_id, safe='')}/stream.{ext}?" + "&".join(qs_parts)
+            # 严格遵循 Emby 原生规范：DirectStreamUrl 不带 /emby 前缀（音频走 /Audio/，视频走 /Videos/）
+            streams = ms.get("MediaStreams") if isinstance(ms.get("MediaStreams"), list) else []
+            is_audio_only = (f".{ext}" in _AUDIO_EXTS) or (
+                bool(streams)
+                and any(isinstance(st, dict) and str(st.get("Type") or "").lower() == "audio" for st in streams)
+                and not any(isinstance(st, dict) and str(st.get("Type") or "").lower() == "video" for st in streams)
+            )
+            media_prefix = "Audio" if is_audio_only else "Videos"
+            direct_url = f"/{media_prefix}/{urllib.parse.quote(item_id, safe='')}/stream.{ext}?" + "&".join(qs_parts)
 
             ms["Protocol"] = "File"
             ms["IsRemote"] = False

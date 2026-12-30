@@ -48,7 +48,7 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "upload_enabled", "upload_existing", "upload_exts", "upload_max_size_mb",
         "upload_max_files_per_run", "upload_interval_minutes", "upload_stable_seconds",
     ),
-    "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
+    "filters": ("video_exts", "audio_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
     "emby": ("enabled", "url", "api_key", "timeout", "batch_size", "collapse_threshold"),
     "gateway": ("host", "port", "link_cache_ttl", "link_cache_max", "rate", "allow_master_temp_mode"),
     "proxy": (
@@ -297,6 +297,7 @@ class ConfigStore:
                 td["proxy"] = ""
         acc = raw.get("account") or {}
         out["account"] = {
+            "name": str(acc.get("name") or "").strip(),
             "cookie_path": acc.get("cookie_path", ""),
             "open_token_path": acc.get("open_token_path", ""),
             "rate": acc.get("rate", 3.0),
@@ -465,6 +466,33 @@ class ConfigStore:
             mg["configured"] = True
             td["merge"] = mg
             raw["tidy"] = td
+            return self._commit(raw)
+
+    def update_master_display_name(self, name: str) -> HubConfig:
+        """修改 115 主账号自定义显示名称（空字符串恢复默认「115 主账号」）。"""
+        clean = str(name or "").strip()
+        if len(clean) > 40:
+            raise ValueError("显示名称长度不能超过 40 个字符")
+        with self._lock:
+            raw = self.read_raw()
+            acc = dict(raw.get("account") or {}) if isinstance(raw.get("account"), dict) else {}
+            if clean:
+                acc["name"] = clean
+            else:
+                acc.pop("name", None)
+            raw["account"] = acc
+            return self._commit(raw)
+
+    def update_master_rate(self, rate: float) -> HubConfig:
+        """修改 115 主账号 API 速率（0.5 ~ 3.0 次/秒）。"""
+        r = round(float(rate), 2)
+        if not (0.5 <= r <= 3.0):
+            raise ValueError("API 速率必须在 0.5 ~ 3.0 次/秒之间")
+        with self._lock:
+            raw = self.read_raw()
+            acc = dict(raw.get("account") or {}) if isinstance(raw.get("account"), dict) else {}
+            acc["rate"] = r
+            raw["account"] = acc
             return self._commit(raw)
 
     def save_schedules(self, schedules: list[dict[str, Any]]) -> HubConfig:

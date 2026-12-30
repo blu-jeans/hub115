@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261229st1">
+    <link rel="stylesheet" href="/static/app.css?v=20261230tk9">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -284,17 +284,10 @@
 
                 <!-- 115 专属导航区 -->
                 <div class="drv-subnav" id="drv115Nav">
-                    <button class="drv-prov" id="drvProvBtn" type="button" title="点击查看 115 主账号详情、VIP 与快捷操作">
-                        <div class="drv-prov-ic p115-ic"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
-                        <div class="drv-prov-info">
-                            <div class="drv-prov-row">
-                                <b id="drvProvName">115 网盘</b>
-                                <span class="drv-vip-mini" id="drvVipMini" style="display:none">VIP</span>
-                            </div>
-                            <span id="drvProvSub">主账号冷库</span>
-                        </div>
-                    </button>
-                    <div class="drv-acc-pop" id="drvAccPop"></div>
+                    <div class="drv-subnav-hd" id="drv115SubHd">
+                        <span class="drv-subnav-name" id="drv115SubTitle">115 主账号</span>
+                        <span class="drv-subnav-tag">快捷导航</span>
+                    </div>
                     <div class="drv-nav-grp">
                         <button class="drv-nav-item on" id="drvRootShortcut" type="button" data-cid="0">
                             <i data-ic="home"></i><span>全部文件</span>
@@ -329,7 +322,10 @@
 
                 <!-- Google Drive 专属导航区 -->
                 <div class="drv-subnav" id="drvGdNav" style="display:none">
-                    <div class="drv-gd-head" id="drvGdHead"></div>
+                    <div class="drv-subnav-hd" id="drvGdSubHd">
+                        <span class="drv-subnav-name" id="drvGdSubTitle">Google Drive</span>
+                        <span class="drv-subnav-tag">快捷导航</span>
+                    </div>
                     <div class="drv-nav-grp" id="drvGdSpaces">
                         <button class="drv-nav-item on" type="button" data-gdspace="my_drive"><i data-ic="home"></i><span>我的云端硬盘</span></button>
                         <button class="drv-nav-item" type="button" data-gdspace="shared_with_me"><i data-ic="users"></i><span>与我共享</span></button>
@@ -1190,6 +1186,7 @@
                             <div class="field full"><label>元数据扩展名（逗号分隔）</label><input class="input mono" data-k="metadata.exts" data-type="list"></div>
                             <div class="field full"><label>回传扩展名（逗号分隔）</label><input class="input mono" data-k="metadata.upload_exts" data-type="list"></div>
                             <div class="field full"><label>视频扩展名（逗号分隔）</label><input class="input mono" data-k="filters.video_exts" data-type="list"></div>
+                            <div class="field full"><label>音频扩展名（逗号分隔，留空停用音乐 STRM；不受最小视频体积限制）</label><input class="input mono" data-k="filters.audio_exts" data-type="list" placeholder=".flac, .mp3, .wav, .m4a, .aac, .ogg, .opus"></div>
                             <div class="field full"><label>排除目录名（逗号分隔）</label><input class="input mono" data-k="filters.exclude_dir_names" data-type="list"></div>
                             <div class="field full"><label>排除正则（每行一条）</label><textarea class="input" rows="2" data-k="filters.exclude_regex" data-type="lines"></textarea></div>
                         </div>
@@ -1806,6 +1803,7 @@
                 <button class="on" type="button" data-role="work">主账号工作 Cookie（必需）</button>
                 <button type="button" data-role="auth">双 Cookie 续登母端（可选）</button>
             </div>
+            <div class="gd-test-box ok" id="masterRoleStatus" style="display:none;margin-bottom:10px"></div>
             <div class="hint" id="masterRoleHint" style="margin-bottom:12px;line-height:1.6">
                 大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo，不承担对外播放流量；保存后自动免扫码签发官方 OpenAPI 令牌，Docker 容器将自动拉起 MediaInfo 网关。
             </div>
@@ -2677,7 +2675,7 @@
                     <label>文件类型过滤</label>
                     <select class="input" id="rpOptFilter">
                         <option value="all">全部可秒传文件</option>
-                        <option value="media">仅视频 + 字幕（Emby 映射可 0-API 对比）</option>
+                        <option value="media">仅视频 + 字幕（不含音频，Emby 映射可 0-API 对比）</option>
                     </select>
                 </div>
                 <div class="field full">
@@ -2931,7 +2929,7 @@
                         <label>快速预设</label>
                         <div class="seg" id="bkRFltPreset" data-val="all">
                             <button type="button" class="on" data-fp="all">全部文件</button>
-                            <button type="button" data-fp="media">仅视频 + 字幕</button>
+                            <button type="button" data-fp="media" title="仅匹配视频与字幕文件（不含音频；备份音乐库请选「全部文件」或自定义扩展名）">仅视频 + 字幕</button>
                             <button type="button" data-fp="video">仅视频文件</button>
                             <button type="button" data-fp="custom">自定义高级筛选</button>
                         </div>
@@ -3795,13 +3793,14 @@
 </div>
 
 <div class="ver-pop" id="verPopover" role="dialog" aria-label="版本更新与回退"></div>
+<div class="drv-acc-pop" id="drvAccPop" role="dialog" aria-label="账号信息与快捷操作"></div>
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261229st1"></script>
+<script src="/static/app.js?v=20261230tk10"></script>
 <script src="/static/configtransfer.js?v=20261229ct2"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
-<script src="/static/rapid.js?v=20261229mv3"></script>
+<script src="/static/rapid.js?v=20261230tk5"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261224mdb1"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
@@ -3810,10 +3809,10 @@
 <script src="/static/views.js?v=20261229st4"></script>
 <script src="/static/recycle.js?v=20261228fix1"></script>
 <script src="/static/links.js?v=20261228fix1"></script>
-<script src="/static/drive.js?v=20261229st5"></script>
+<script src="/static/drive.js?v=20261230tk10"></script>
 <script src="/static/dual.js?v=20261229st5"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
-<script src="/static/tasks.js?v=20261229mv3"></script>
+<script src="/static/tasks.js?v=20261230tk10"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>
 </body>
 </html>

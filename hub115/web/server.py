@@ -104,6 +104,7 @@ from ..rapid import (
     rapid_job_enrich_upload_breakdown,
     rapid_job_export_csv,
     rapid_job_get,
+    rapid_item_dismiss,
     rapid_job_items_page,
     rapid_job_list,
     rapid_job_retry_items,
@@ -745,7 +746,7 @@ class WebApp:
                 cid = str(raw.get("cid") or raw.get("id") or "0").strip() or "0"
                 path_s = str(raw.get("path") or "").strip() or ("/根目录" if cid == "0" else f"cid:{cid}")
                 return normalize_endpoint(
-                    {"kind": "115", "account_id": 0, "drive_name": "115 主账号", "id": cid, "path": path_s},
+                    {"kind": "115", "account_id": 0, "drive_name": self.cfg.account.display_name, "id": cid, "path": path_s},
                     role=role,
                 ), False
             if k == "p115":
@@ -1111,7 +1112,7 @@ class WebApp:
             rules = backup_rule_list(conn)
             active_jobs_in_rules = [r["active_job"] for r in rules if isinstance(r.get("active_job"), dict)]
             if active_jobs_in_rules:
-                rapid_job_enrich_upload_breakdown(conn, active_jobs_in_rules)
+                rapid_job_enrich_upload_breakdown(conn, active_jobs_in_rules, master_display_name=self.cfg.account.display_name)
             scopes = load_mapping_scopes(conn, self.cfg)
         finally:
             conn.close()
@@ -1350,8 +1351,8 @@ class WebApp:
                     except Exception:
                         out["path"] = f"cid:{cid}"
             else:
-                out["account_name"] = "115 主账号"
-                out["drive_name"] = "115 主账号"
+                out["account_name"] = self.cfg.account.display_name
+                out["drive_name"] = self.cfg.account.display_name
                 if cid != "0" and (not out.get("path") or str(out["path"]).startswith("cid:")):
                     try:
                         pg = self.drive.list_dir(cid, offset=0, limit=1, dirs_only=True)
@@ -1610,7 +1611,7 @@ class WebApp:
         try:
             transfers = rapid_job_active_transfers(conn, live_snap=live_snap)
             active_jobs = rapid_job_list(conn, active_only=True, limit=20)
-            rapid_job_enrich_upload_breakdown(conn, active_jobs)
+            rapid_job_enrich_upload_breakdown(conn, active_jobs, master_display_name=self.cfg.account.display_name)
             uid = self._master_uid()
             ledger = QuotaLedger(
                 daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
@@ -1662,7 +1663,7 @@ class WebApp:
         try:
             transfers = rapid_job_active_transfers(conn, live_snap=live_snap)
             jobs = rapid_job_list(conn, active_only=False, limit=limit)
-            rapid_job_enrich_upload_breakdown(conn, jobs)
+            rapid_job_enrich_upload_breakdown(conn, jobs, master_display_name=self.cfg.account.display_name)
             counts = tasks_center_counts(conn, jobs=jobs, transfers=transfers, live_summary=live_summary)
             uid = self._master_uid()
             ledger = QuotaLedger(
@@ -1724,7 +1725,7 @@ class WebApp:
         conn = connect(self.cfg.db_path, readonly=True)
         try:
             jobs = rapid_job_list(conn, active_only=active_only, limit=limit)
-            rapid_job_enrich_upload_breakdown(conn, jobs)
+            rapid_job_enrich_upload_breakdown(conn, jobs, master_display_name=self.cfg.account.display_name)
             active_jobs = jobs if active_only else [j for j in jobs if j.get("state") in ACTIVE_JOB_STATES]
             return {"ok": True, "jobs": jobs, "active_count": len(active_jobs)}
         finally:
@@ -3313,6 +3314,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
         },
         "filters": {
             "video_exts": sorted(flt.video_exts),
+            "audio_exts": sorted(flt.audio_exts),
             "min_video_size_mb": flt.min_video_size_mb,
             "exclude_dir_names": sorted(flt.exclude_dir_names),
             "exclude_regex": [p.pattern for p in flt.exclude_regex],
@@ -3716,6 +3718,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     aid_s = path[len("/api/p115-accounts/") :].strip("/")
                     if aid_s.isdigit():
                         aid = int(aid_s)
+                        role_p = str(body.get("role") or "work").strip().lower()
                         qsid = str(body.get("session_id") or "").strip()
                         raw_ck = str(body.get("cookie") or "").strip()
                         if qsid:
@@ -3724,6 +3727,14 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                             except RuntimeError as exc_qr:
                                 self._json(400, {"ok": False, "error": str(exc_qr)})
                                 return
+                        if role_p == "auth":
+                            if not raw_ck:
+                                self._json(400, {"ok": False, "error": "请扫码或粘贴续登母端 Cookie"})
+                                return
+                            acc = app.p115_extra_reg.save_auth_cookie(aid, raw_ck)
+                            app.p115_extra.invalidate_account(aid)
+                            self._json(200, {"ok": True, "account": acc})
+                            return
                         prof = None
                         if raw_ck:
                             v_rate = body.get("rate") if body.get("rate") not in (None, "") else 2.0
@@ -3756,6 +3767,26 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         app.storage.invalidate_mount(mid)
                         self._json(200, {"ok": True, "mount": mount})
                         return
+                elif path == "/api/master/display-name":
+                    raw_nm = str(body.get("name") or "").strip()
+                    if len(raw_nm) > 40:
+                        self._err(400, "显示名称长度不能超过 40 个字符")
+                        return
+                    cfg = app.store.update_master_display_name(raw_nm)
+                    app.reload_cfg(cfg)
+                    app.drive._account_label = cfg.account.display_name
+                    self._json(200, {"ok": True, "name": cfg.account.name, "display_name": cfg.account.display_name})
+                    return
+                elif path == "/api/master/rate":
+                    try:
+                        rate_v = float(body.get("rate"))
+                    except (TypeError, ValueError):
+                        self._err(400, "无效的 API 速率数值")
+                        return
+                    cfg = app.store.update_master_rate(rate_v)
+                    app.reload_cfg(cfg)
+                    self._json(200, {"ok": True, "rate": cfg.account.rate})
+                    return
                 elif path.startswith("/api/backup/rules/"):
                     rid_s = path[len("/api/backup/rules/") :].strip("/")
                     if rid_s.isdigit():
@@ -3906,6 +3937,74 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         app.storage.reset_known_hosts(mid)
                         self._json(200, {"ok": ok, "orphan_rules": refs["rules"]})
                         return
+                elif path == "/api/master/credentials":
+                    # 解绑前先检查是否有活跃任务正在使用主账号，防止运行中续登把 Cookie 重新写回
+                    busy_reasons: list[str] = []
+                    if app.tasks.busy_nowait:
+                        busy_reasons.append("STRM 同步/扫描任务正在运行")
+                    if app.cfg.db_path.is_file():
+                        conn_chk = connect(app.cfg.db_path, readonly=True)
+                        try:
+                            try:
+                                active_rapid = rapid_job_list(conn_chk, active_only=True, limit=200)
+                                master_rapid = [
+                                    j for j in active_rapid
+                                    if (
+                                        (isinstance(j.get("src_endpoint"), dict) and str(j["src_endpoint"].get("kind") or "") == "115" and int(j["src_endpoint"].get("account_id") or 0) == 0)
+                                        or (isinstance(j.get("dst_endpoint"), dict) and str(j["dst_endpoint"].get("kind") or "") == "115" and int(j["dst_endpoint"].get("account_id") or 0) == 0)
+                                        or (not j.get("src_endpoint") and not j.get("dst_endpoint"))
+                                    )
+                                ]
+                                if master_rapid:
+                                    busy_reasons.append(f"{len(master_rapid)} 个进行中的传输/备份任务")
+                            except Exception:
+                                pass
+                            try:
+                                tidy_cnt = int(
+                                    conn_chk.execute(
+                                        "SELECT COUNT(*) FROM tidy_jobs WHERE state IN ('scanning','running','applying')"
+                                    ).fetchone()[0]
+                                )
+                                if tidy_cnt > 0:
+                                    busy_reasons.append(f"{tidy_cnt} 个进行中的整理/合并任务")
+                            except Exception:
+                                pass
+                        finally:
+                            conn_chk.close()
+                    if busy_reasons:
+                        self._json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "当前仍有使用 115 主账号的活跃任务（" + "、".join(busy_reasons) + "），请先停止或等待任务完成后再解绑",
+                            },
+                        )
+                        return
+
+                    # 仅清除本机主账号工作/续登 Cookie、OpenAPI 令牌与资料缓存，绝不删除 STRM、数据库或云盘文件
+                    work_p, auth_p, open_p = app._master_paths()
+                    prof_p = app._master_profile_path()
+                    failed_files: list[str] = []
+                    for fp in (work_p, auth_p, open_p, prof_p):
+                        if fp is not None and fp.is_file():
+                            try:
+                                fp.unlink()
+                            except OSError as exc_u:
+                                failed_files.append(f"{fp.name}: {exc_u}")
+                    app.drive.reset(uid=None, keep_cache_if_same_uid=False)
+                    app.notify_proxy_reload(reset_master=True)
+                    if failed_files:
+                        self._json(
+                            500,
+                            {
+                                "ok": False,
+                                "error": "部分主账号凭据文件删除失败：" + "；".join(failed_files),
+                                "failed_files": failed_files,
+                            },
+                        )
+                        return
+                    self._json(200, {"ok": True, "master": app.master_status(live=False)})
+                    return
                 elif path.startswith("/api/backup/rules/"):
                     rid_s = path[len("/api/backup/rules/") :].strip("/")
                     if rid_s.isdigit():
@@ -5209,6 +5308,23 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         self._json(200, {"ok": True, "rule": rule})
                         return
                 self._err(404, "unknown backup rule action")
+            elif path.startswith("/api/tasks/items/") and path.endswith("/dismiss"):
+                iid_s = path[len("/api/tasks/items/") : -len("/dismiss")].strip("/")
+                if not iid_s.isdigit():
+                    self._err(400, "非法的任务明细 ID")
+                    return
+                conn = connect(app.cfg.db_path, readonly=False)
+                try:
+                    res = rapid_item_dismiss(conn, int(iid_s))
+                except KeyError as exc:
+                    self._err(404, str(exc).strip("'\""))
+                    return
+                except RuntimeError as exc:
+                    self._err(409, str(exc))
+                    return
+                finally:
+                    conn.close()
+                self._json(200, res)
             elif path.startswith("/api/rapid/jobs/"):
                 parts = [p for p in path[len("/api/rapid/jobs/") :].split("/") if p]
                 if len(parts) == 2 and parts[0].isdigit():

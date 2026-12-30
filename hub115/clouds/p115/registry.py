@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from api115 import parse_cookie_meta, write_cookie_atomic
+from api115 import NativeCookieClient, parse_cookie_meta, write_cookie_atomic
+from api115.auth import read_open_token_file
 
 from ...core.config import HubConfig
 from ...core.db import connect, transaction
@@ -45,6 +46,35 @@ def _uid_from_cookie(cookie_str: str) -> str:
     if isinstance(meta, Mapping):
         return str(meta.get("uid") or "").strip()
     return ""
+
+
+def _parse_cookie_kv(cookie_str: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in str(cookie_str or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            ks = k.strip().upper()
+            vs = v.strip()
+            if ks and vs:
+                out[ks] = vs
+    return out
+
+
+def _cookie_is_complete(cookie_str: str) -> bool:
+    kv = _parse_cookie_kv(cookie_str)
+    return bool(kv.get("UID") and kv.get("CID") and kv.get("SEID"))
+
+
+def _same_device_endpoint(ssoent_a: str, app_a: str, ssoent_b: str, app_b: str) -> bool:
+    sa = str(ssoent_a or "").strip().upper()
+    sb = str(ssoent_b or "").strip().upper()
+    if sa and sb and sa == sb:
+        return True
+    aa = str(app_a or "").strip().lower()
+    ab = str(app_b or "").strip().lower()
+    if aa and ab and aa == ab:
+        return True
+    return False
 
 
 def _mask_uid(uid: str) -> str:
@@ -115,8 +145,20 @@ class P115ExtraAccountRegistry:
     def cred_dir_for(self, account_id: int) -> Path:
         return self._cfg_getter().db_path.parent / "p115_accounts" / str(int(account_id))
 
-    def _materialize_cred_files(self, account_id: int, cookie_str: str) -> tuple[Path, Path, Path, Path]:
+    def _materialize_cred_files(
+        self,
+        account_id: int,
+        cookie_str: str,
+        *,
+        force_overwrite: bool = False,
+        clean_dir: bool = False,
+    ) -> tuple[Path, Path, Path, Path, str]:
         d = self.cred_dir_for(account_id)
+        if clean_dir and d.exists():
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                pass
         d.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(d, 0o700)
@@ -125,7 +167,9 @@ class P115ExtraAccountRegistry:
         ck_p = d / "cookies-115.txt"
         auth_p = d / "cookies-115-auth.txt"
         tok_p = d / "open-token-115.json"
-        if cookie_str:
+        ck_in = str(cookie_str or "").strip()
+        eff_ck = ck_in
+        if ck_in:
             old_uid = ""
             old_ck = ""
             if ck_p.is_file():
@@ -134,19 +178,46 @@ class P115ExtraAccountRegistry:
                     old_uid = _uid_from_cookie(old_ck)
                 except Exception:
                     pass
-            if old_ck != cookie_str.strip():
-                write_cookie_atomic(ck_p, cookie_str)
+            new_uid = _uid_from_cookie(ck_in)
+            # 运行时加载时保留自动续登写回磁盘的同 UID 最新 Cookie，仅新建/显式更换凭据/配置导入时强制覆写
+            if (
+                not force_overwrite
+                and old_ck
+                and _cookie_is_complete(old_ck)
+                and old_uid
+                and new_uid
+                and old_uid == new_uid
+            ):
+                eff_ck = old_ck
+            else:
+                if old_ck != ck_in:
+                    write_cookie_atomic(ck_p, ck_in)
+                    try:
+                        os.chmod(ck_p, 0o600)
+                    except OSError:
+                        pass
+                eff_ck = ck_in
+            if old_uid and new_uid and old_uid != new_uid:
+                for stale_p in (tok_p, auth_p):
+                    if stale_p.is_file():
+                        try:
+                            stale_p.unlink()
+                        except OSError:
+                            pass
+            elif new_uid and auth_p.is_file():
                 try:
-                    os.chmod(ck_p, 0o600)
+                    a_uid = _uid_from_cookie(auth_p.read_text(encoding="utf-8", errors="ignore").strip())
+                    if a_uid and a_uid != new_uid:
+                        auth_p.unlink()
                 except OSError:
                     pass
-            new_uid = _uid_from_cookie(cookie_str)
-            if old_uid and new_uid and old_uid != new_uid and tok_p.is_file():
-                try:
-                    tok_p.unlink()
-                except OSError:
-                    pass
-        return d, ck_p, auth_p, tok_p
+        return d, ck_p, auth_p, tok_p, eff_ck
+
+    def sync_imported_cookie(self, account_id: int, cookie_str: str, *, clean_dir: bool = False) -> None:
+        """配置包导入后强制将新 Cookie 同步至磁盘凭据目录，避免被旧续登文件遮蔽。"""
+        ck = str(cookie_str or "").strip()
+        if ck:
+            self._materialize_cred_files(account_id, ck, force_overwrite=True, clean_dir=clean_dir)
 
     def _unseal_cookie(self, conn: sqlite3.Connection, secret_id: str, account_id: int) -> str:
         sid = str(secret_id or "").strip()
@@ -162,14 +233,41 @@ class P115ExtraAccountRegistry:
         return ""
 
     def _row_to_public(self, row: sqlite3.Row) -> dict[str, Any]:
+        aid = int(row["id"])
         uid = str(row["uid"] or "")
+        open_ready = False
+        app_tag = ""
+        auth_configured = False
+        auth_app = ""
+        auth_uid_masked = ""
+        try:
+            d = self.cred_dir_for(aid)
+            tok = read_open_token_file(d / "open-token-115.json")
+            open_ready = bool(tok and (tok.get("access_token") or tok.get("refresh_token")))
+            ck_p = d / "cookies-115.txt"
+            if ck_p.is_file():
+                _u, _s, app_tag = parse_cookie_meta(ck_p.read_text(encoding="utf-8", errors="ignore").strip())
+            auth_p = d / "cookies-115-auth.txt"
+            if auth_p.is_file():
+                a_uid, _as, a_app = parse_cookie_meta(auth_p.read_text(encoding="utf-8", errors="ignore").strip())
+                if a_uid:
+                    auth_configured = True
+                    auth_app = str(a_app or "")
+                    auth_uid_masked = _mask_uid(a_uid)
+        except Exception:
+            pass
         return {
-            "id": int(row["id"]),
+            "id": aid,
             "name": str(row["name"]),
             "uid_masked": _mask_uid(uid),
             "user_name": str(row["user_name"] or ""),
             "vip_label": str(row["vip_label"] or ""),
             "has_cookie": bool(row["cred_secret_id"]),
+            "open_ready": open_ready,
+            "app": str(app_tag or ""),
+            "auth_configured": auth_configured,
+            "auth_app": auth_app,
+            "auth_uid_masked": auth_uid_masked,
             "space_total": int(row["space_total"] or 0),
             "space_remain": int(row["space_remain"] or 0),
             "rate": float(row["rate"] or 2.0),
@@ -214,14 +312,14 @@ class P115ExtraAccountRegistry:
             conn.close()
         if not ck:
             raise P115ExtraError(f"115 账号「{row['name']}」凭据缺失或解密失败，请重新登录", status=400)
-        d, ck_p, auth_p, tok_p = self._materialize_cred_files(aid, ck)
+        d, ck_p, auth_p, tok_p, eff_ck = self._materialize_cred_files(aid, ck, force_overwrite=False)
         return P115AccountRuntime(
             id=aid,
             name=str(row["name"]),
             uid=str(row["uid"] or ""),
             user_name=str(row["user_name"] or ""),
             vip_label=str(row["vip_label"] or ""),
-            cookie=ck,
+            cookie=eff_ck,
             cred_dir=d,
             cookie_path=ck_p,
             auth_cookie_path=auth_p,
@@ -304,7 +402,7 @@ class P115ExtraAccountRegistry:
                 raise
         finally:
             conn.close()
-        self._materialize_cred_files(aid, ck)
+        self._materialize_cred_files(aid, ck, force_overwrite=True, clean_dir=True)
         return self._row_to_public(row)
 
     def update_account(
@@ -337,10 +435,24 @@ class P115ExtraAccountRegistry:
             sp_total = int(row_old["space_total"] or 0)
             sp_remain = int(row_old["space_remain"] or 0)
             if new_ck:
+                if not _cookie_is_complete(new_ck):
+                    raise P115ExtraError("新 Cookie 格式不完整，必须包含 UID / CID / SEID")
                 uid = str((profile or {}).get("uid") or _uid_from_cookie(new_ck) or uid).strip()
                 if not uid:
                     raise P115ExtraError("新 Cookie 缺少有效的 UID")
                 self._check_uid_unique(conn, uid, exclude_id=aid, master_uid=master_uid)
+                auth_p_chk = self.cred_dir_for(aid) / "cookies-115-auth.txt"
+                if auth_p_chk.is_file():
+                    try:
+                        a_uid, a_sso, a_app = parse_cookie_meta(auth_p_chk.read_text(encoding="utf-8", errors="ignore").strip())
+                    except Exception:
+                        a_uid, a_sso, a_app = "", "", ""
+                    _, w_sso, w_app = parse_cookie_meta(new_ck)
+                    if a_uid and uid and a_uid == uid and _same_device_endpoint(w_sso, w_app, a_sso, a_app):
+                        raise P115ExtraError(
+                            f"新工作 Cookie 设备端（{w_app or w_sso}）与已配置的续登母端（{a_app or a_sso}）相同，"
+                            "会互踢掉线，请换一个闲置设备端扫码"
+                        )
             if profile:
                 user_name = str(profile.get("user_name") or user_name).strip()
                 vip_label = str(profile.get("vip_label") or vip_label).strip()
@@ -388,8 +500,68 @@ class P115ExtraAccountRegistry:
         finally:
             conn.close()
         if new_ck:
-            self._materialize_cred_files(aid, new_ck)
+            self._materialize_cred_files(aid, new_ck, force_overwrite=True)
         return self._row_to_public(new_row)
+
+    def save_auth_cookie(self, account_id: int, auth_cookie: str, *, verify_live: bool = True) -> dict[str, Any]:
+        """为独立挂载的 115 账号保存双 Cookie 续登母端（cookies-115-auth.txt，0600 权限）。"""
+        aid = int(account_id)
+        ck = str(auth_cookie or "").strip()
+        if not ck:
+            raise P115ExtraError("续登母端 Cookie 不能为空")
+        if not _cookie_is_complete(ck):
+            raise P115ExtraError("续登母端 Cookie 格式不完整，必须包含 UID / CID / SEID")
+        a_uid, a_sso, a_app = parse_cookie_meta(ck)
+        if not a_uid:
+            raise P115ExtraError("续登母端 Cookie 缺少有效的 UID")
+        conn = self._conn(readonly=True)
+        try:
+            row = conn.execute("SELECT * FROM p115_accounts WHERE id = ?", (aid,)).fetchone()
+            if row is None:
+                raise P115ExtraError(f"未找到挂载的 115 账号 (id={aid})", status=404)
+            work_uid = str(row["uid"] or "").strip()
+            if work_uid and work_uid != a_uid:
+                raise P115ExtraError(
+                    f"续登母端必须是同一个 115 账号（当前账号 UID {_mask_uid(work_uid)}，母端为 {_mask_uid(a_uid)}）"
+                )
+            d = self.cred_dir_for(aid)
+            d.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+            work_ck = ""
+            ck_p = d / "cookies-115.txt"
+            if ck_p.is_file():
+                work_ck = ck_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if not work_ck:
+                work_ck = self._unseal_cookie(conn, str(row["cred_secret_id"] or ""), aid)
+            if work_ck:
+                _, w_sso, w_app = parse_cookie_meta(work_ck)
+                if _same_device_endpoint(w_sso, w_app, a_sso, a_app):
+                    raise P115ExtraError(
+                        f"续登母端设备端（{a_app or a_sso}）不能与当前工作端（{w_app or w_sso}）相同，否则会互踢掉线，请换一个闲置设备端"
+                    )
+            if verify_live:
+                try:
+                    cc = NativeCookieClient(ck, timeout=15.0)
+                    live_uid_int, _uk = cc.verify_cookie_live()
+                    live_uid = str(live_uid_int or "").strip()
+                except Exception as exc:
+                    raise P115ExtraError(f"续登母端 Cookie 联网验活失败：{exc}") from exc
+                if work_uid and live_uid and live_uid != work_uid:
+                    raise P115ExtraError(
+                        f"续登母端联网验活 UID（{_mask_uid(live_uid)}）与当前账号（{_mask_uid(work_uid)}）不一致"
+                    )
+            auth_p = d / "cookies-115-auth.txt"
+            write_cookie_atomic(auth_p, ck)
+            try:
+                os.chmod(auth_p, 0o600)
+            except OSError:
+                pass
+            return self._row_to_public(row)
+        finally:
+            conn.close()
 
     def delete_account(self, account_id: int) -> bool:
         aid = int(account_id)

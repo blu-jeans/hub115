@@ -1948,14 +1948,17 @@ class RapidEngine:
                     dst_dm = self._ensure_dir_chain(rel_d)
                 except Exception:
                     continue
-                src_f = dq[0]
+                want_ext = extract_file_ext(str(it["name"] or "")).lower()
+                src_f = next((cand for cand in dq if extract_file_ext(str(cand.get("name") or "")).lower() == want_ext), None)
+                if src_f is None:
+                    continue
                 src_pid = str(src_f["pid"])
                 dst_idx = self._dir_file_index.setdefault(dst_dm.cid, {})
                 dst_planned = planned_move_names.setdefault(dst_dm.cid, set())
                 if src_pid == dst_dm.cid:
                     if str(it["name"]).casefold() in dst_idx or str(it["name"]).casefold() in dst_planned:
                         continue
-                    dq.popleft()
+                    dq.remove(src_f)
                     dst_planned.add(str(it["name"]).casefold())
                     pure_renames.append((it, src_f, dst_dm))
                 else:
@@ -1964,7 +1967,7 @@ class RapidEngine:
                     new_ncf = str(it["name"]).casefold()
                     if old_ncf in dst_idx or old_ncf in dst_planned or new_ncf in dst_idx or new_ncf in dst_planned:
                         continue
-                    dq.popleft()
+                    dq.remove(src_f)
                     dst_planned.add(old_ncf)
                     dst_planned.add(new_ncf)
                     move_groups.setdefault(dst_dm.cid, []).append((it, src_f, dst_dm))
@@ -2028,7 +2031,7 @@ class RapidEngine:
                 def _do_br() -> dict[str, Any]:
                     assert self._api is not None
                     with self._account_lock_if_controlled():
-                        return self._api.batch_rename(ren_pairs, old_names=old_names_map, allow_ext_change=True)
+                        return self._api.batch_rename(ren_pairs, old_names=old_names_map, allow_ext_change=False)
 
                 br_res = self._run_with_sync_wait(_do_br)
                 renamed_set = set(str(x) for x in (br_res.get("renamed_fids") or []))
@@ -2154,7 +2157,8 @@ class RapidEngine:
                 "SELECT COUNT(*) AS tot, "
                 "SUM(CASE WHEN state IN ('failed','too_large') THEN 1 ELSE 0 END) AS nf, "
                 "SUM(CASE WHEN state = 'uncertain' THEN 1 ELSE 0 END) AS nu, "
-                "SUM(CASE WHEN state IN ('need_upload','uploading','quota_deferred') THEN 1 ELSE 0 END) AS nd "
+                "SUM(CASE WHEN state IN ('need_upload','uploading','quota_deferred') THEN 1 ELSE 0 END) AS nd, "
+                "SUM(CASE WHEN state = 'skipped' AND reason LIKE '%手动移出待传队列%' THEN 1 ELSE 0 END) AS nm "
                 "FROM rapid_job_items WHERE job_id = ?",
                 (self._job_id,),
             ).fetchone()
@@ -2162,6 +2166,12 @@ class RapidEngine:
             nf = int(row_st["nf"] or 0)
             nu = int(row_st["nu"] or 0)
             nd = int(row_st["nd"] or 0)
+            nm = int(row_st["nm"] or 0)
+        if nm > 0:
+            self._sync_stats["prune_held"] = f"安全保护：存在 {nm} 个用户手动移出队列项，已暂缓镜像清理防误删"
+            self._save_sync_stats()
+            self._log(f"[hub115-rapid] {self._sync_stats['prune_held']}")
+            return
 
         if tot_gd == 0 and self._sync_live_files:
             msg = "安全熔断：Google Drive 源目录为 0 个文件，已拒绝清空 115 目标目录"
@@ -2495,15 +2505,21 @@ class RapidEngine:
             dcnt = int(info.get("folder_count") or 0)
             if fcnt == 0 and dcnt == 0:
                 return
-            if fcnt > 25000 or dcnt > 15000:
+            cc_avail = getattr(self._api, "cookie_client", None)
+            has_fast_api = (
+                cc_avail is not None
+                and bool(getattr(cc_avail, "cookies_str", ""))
+                and callable(getattr(self._api, "list_files_fast", None))
+                and callable(getattr(self._api, "skim_file_names", None))
+            )
+            use_fast_prediff = has_fast_api and fcnt > 5000 and fcnt <= 200000 and dcnt <= 50000
+            if not use_fast_prediff and (fcnt > 25000 or dcnt > 15000):
                 self._log(
                     f"[hub115-rapid] 目标目录规模较大 ({fcnt} 文件 / {dcnt} 目录)，采用按需局部列举模式"
                 )
                 return
 
             flat_dirs = self._api.list_dirs_flat(self._dst_cid) if dcnt > 0 else []
-            flat_files, _, reported = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
-            partial = reported > len(flat_files) or (fcnt > 0 and reported == 0)
 
             children_by_p2: dict[str, list[tuple[str, str]]] = {}
             for d in flat_dirs:
@@ -2514,6 +2530,7 @@ class RapidEngine:
                     children_by_p2.setdefault(pid_s, []).append((did_s, nm_s))
 
             cid_to_rel2: dict[str, str] = {self._dst_cid: ""}
+            rel_cf_to_cid2: dict[str, str] = {"": self._dst_cid}
             rel_to_dm2: dict[str, _DirMeta] = {}
             sub_cache2: dict[str, dict[str, str]] = {self._dst_cid: {}}
             file_idx2: dict[str, dict[str, dict[str, Any]]] = {self._dst_cid: {}}
@@ -2530,6 +2547,7 @@ class RapidEngine:
                     if cc not in cid_to_rel2:
                         crel = f"{prel}/{cname}" if prel else cname
                         cid_to_rel2[cc] = crel
+                        rel_cf_to_cid2[crel.casefold()] = cc
                         rel_to_dm2[crel] = _DirMeta(
                             rel_dir=crel,
                             parent_rel=prel,
@@ -2542,6 +2560,79 @@ class RapidEngine:
                         sub_cache2.setdefault(cc, {})
                         file_idx2.setdefault(cc, {})
                         bfs2.append(cc)
+
+            if use_fast_prediff:
+                fast_files, reported = self._api.list_files_fast(self._dst_cid, include_sha1=True)
+                partial_fast = (reported > len(fast_files)) or (fcnt > 0 and reported == 0)
+                # 仅在平铺完整时预热目录骨架缓存（缺项时不注入缓存，已查到的同名同 SHA-1 仍可跳过）
+                if not partial_fast:
+                    with self._meta_lock:
+                        for rel_k, dm_v in rel_to_dm2.items():
+                            self._rel_to_dir.setdefault(rel_k, dm_v)
+                        for p_k, sm_v in sub_cache2.items():
+                            self._subdir_cache[p_k] = sm_v
+
+                pid_sha_map: dict[tuple[str, str], list[tuple[str, str]]] = {}
+                for f in fast_files:
+                    pcid = str(f.get("parent_id") or "").strip()
+                    sha_u = str(f.get("sha1") or "").strip().upper()
+                    fid_s = str(f.get("id") or "").strip()
+                    pc_s = str(f.get("pickcode") or "").strip()
+                    if pcid in cid_to_rel2 and len(sha_u) == 40 and fid_s:
+                        pid_sha_map.setdefault((pcid, sha_u), []).append((fid_s, pc_s))
+
+                cand_pairs: list[tuple[Any, str, list[tuple[str, str]]]] = []
+                cand_fids: list[str] = []
+                for pr in rem_rows:
+                    sha1_u = str(pr["sha1"] or "").strip().upper()
+                    if len(sha1_u) != 40:
+                        continue
+                    rdir_cf = str(pr["rel_dir"] or "").strip("/").casefold()
+                    target_pid = rel_cf_to_cid2.get(rdir_cf)
+                    if not target_pid:
+                        continue
+                    cands = pid_sha_map.get((target_pid, sha1_u))
+                    if cands:
+                        cand_pairs.append((pr, target_pid, cands))
+                        for cfid, _ in cands:
+                            cand_fids.append(cfid)
+
+                skim_map = (
+                    self._api.skim_file_names(cand_fids)
+                    if cand_fids
+                    else {}
+                )
+                t2_hits_fast: list[tuple[str, str, str, int, int]] = []
+                now_ts_fast = int(time.time())
+                for pr, target_pid, cands in cand_pairs:
+                    want_nm = str(pr["name"]).casefold()
+                    for cfid, cpc in cands:
+                        sk = skim_map.get(cfid)
+                        if sk is not None and str(sk.get("name") or "").casefold() == want_nm:
+                            t2_hits_fast.append(
+                                (cfid, cpc or str(sk.get("pickcode") or ""), target_pid, now_ts_fast, int(pr["id"]))
+                            )
+                            break
+
+                if t2_hits_fast:
+                    with self._db_lock, transaction(self._conn):
+                        self._conn.executemany(
+                            "UPDATE rapid_job_items SET state = 'exists', "
+                            "reason = '115 高速快照预对比：已存在同名同 SHA-1（跳过）', "
+                            "fid = ?, pickcode = ?, dst_cid = ?, updated_at = ? WHERE id = ?",
+                            t2_hits_fast,
+                        )
+                        rapid_job_recount(self._conn, self._job_id, in_tx=True)
+
+                self._log(
+                    f"[hub115-rapid] 任务 #{self._job_id} 115 高速预对比完成 ({time.monotonic() - t2_start:.2f}s): "
+                    f"载入 {len(flat_dirs)} 目录 / {len(fast_files)} 文件（候选补名 {len(cand_fids)}），"
+                    f"批量跳过 {len(t2_hits_fast)} 个已存在项，剩余 {len(rem_rows) - len(t2_hits_fast)} 个进入秒传"
+                )
+                return
+
+            flat_files, _, reported = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
+            partial = reported > len(flat_files) or (fcnt > 0 and reported == 0)
 
             live_map: dict[tuple[str, str], dict[str, Any]] = {}
             for f in flat_files:

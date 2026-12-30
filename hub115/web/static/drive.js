@@ -763,6 +763,28 @@
         if (H.saveLastRoute) H.saveLastRoute(h.slice(1));
     }
 
+    function masterDisplayName() {
+        return String((D.shortcuts && (D.shortcuts.display_name || D.shortcuts.provider_label)) || "").trim() || "115 主账号";
+    }
+
+    function vipMiniBadgeHtml(vipLevel, vipActive) {
+        const raw = String(vipLevel || "").trim();
+        if (!raw && !vipActive) return "";
+        const txt = /svip/i.test(raw) ? "SVIP" : "VIP";
+        return `<span class="drv-vip-mini" title="${esc(raw || txt)}">${txt}</span>`;
+    }
+
+    function format115Sub(userName, uidMasked, fallback) {
+        const nm = String(userName || "").trim();
+        const um = String(uidMasked || "").trim();
+        const tail = um.replace(/^\*+/, "");
+        if (nm && um) {
+            if (nm === um || (/^\d+$/.test(nm) && tail && nm.endsWith(tail))) return nm;
+            return `${nm} · ${um}`;
+        }
+        return nm || um || fallback;
+    }
+
     // ============================================================ 多云切换栏
     function renderCloudList() {
         const listEl = $("#drvCloudList");
@@ -771,34 +793,49 @@
         const drives = C ? C.getDrives() : [];
         const p115Accounts = C && C.getP115Accounts ? C.getP115Accounts() : [];
         const mounts = C && C.getMounts ? C.getMounts() : [];
-        const s115 = D.shortcuts || {};
-        const p115 = s115.profile || {};
+        const s115 = D.shortcuts || null;
+        const p115 = (s115 && s115.profile) || {};
+        const sp115 = (s115 && s115.space) || {};
         const on115 = !isGD() && !isP115() && !isMount();
+        const masterLbl = masterDisplayName();
+        const mDotCls = !s115 ? "unk" : (s115.configured ? "ok" : "err");
+        const mUid = p115.uid_masked || (s115 && s115.uid_masked) || "";
+        const mSubTxt = !s115
+            ? "加载中…"
+            : (s115.configured ? format115Sub(p115.user_name, mUid, "已登录") : "未登录");
+        const mVipBadge = (s115 && s115.configured) ? vipMiniBadgeHtml(p115.vip_level, p115.vip_active) : "";
+        const mTipParts = [masterLbl];
+        if (p115.user_name && p115.user_name !== masterLbl) mTipParts.push(p115.user_name);
+        if (p115.vip_level) mTipParts.push(p115.vip_level);
+        if (sp115.total > 0) mTipParts.push(`剩 ${fmtBytes(sp115.remaining || Math.max(0, sp115.total - sp115.used))} / ${fmtBytes(sp115.total)}`);
 
-        let html = `<div class="drv-cloud-item ${on115 ? "on" : ""}" data-clsrc="115">
+        let html = `<div class="drv-cloud-item ${on115 ? "on" : ""}" data-clsrc="115" title="${esc(mTipParts.join(" · "))}">
             <div class="drv-cloud-ic p115-ic"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
             <div class="drv-cloud-meta">
-                <div class="drv-cloud-name"><span class="cl-dot ${s115.configured ? "ok" : "err"}"></span><span>115 主账号</span></div>
-                <div class="drv-cloud-sub"><span>${esc(p115.user_name || (s115.configured ? (p115.uid_masked || "已登录") : "未登录"))}</span></div>
+                <div class="drv-cloud-name"><span class="cl-dot ${mDotCls}"></span><span class="drv-cloud-name-txt">${esc(masterLbl)}</span>${mVipBadge}</div>
+                <div class="drv-cloud-sub"><span class="drv-cloud-sub-txt">${esc(mSubTxt)}</span></div>
             </div>
-            <button class="drv-cloud-gear" type="button" data-clcfg="115" title="查看 115 主账号详情">${ic("settings")}</button>
+            <button class="drv-cloud-gear" type="button" data-clcfg="115" title="账号详情与设置">${ic("settings")}</button>
         </div>`;
 
         for (const a of p115Accounts) {
             const on = isP115() && Number(D.src.p115Id) === Number(a.id);
             const dotCls = C ? C.statusDotCls(a.status) : "unk";
-            const subTxt = a.user_name || a.uid_masked || (a.status === "error" ? "凭据异常" : "已连接");
+            const subTxt = a.status === "error"
+                ? "凭据异常"
+                : format115Sub(a.user_name, a.uid_masked, "已连接");
+            const vipBadge = vipMiniBadgeHtml(a.vip_label, !!a.vip_label);
             const tipParts = [a.name];
             if (a.user_name && a.user_name !== a.name) tipParts.push(a.user_name);
             if (a.vip_label) tipParts.push(a.vip_label);
             if (a.space_total > 0) tipParts.push(`剩 ${fmtBytes(a.space_remain)} / ${fmtBytes(a.space_total)}`);
             html += `<div class="drv-cloud-item ${on ? "on" : ""}" data-clsrc="p115" data-p115id="${a.id}" title="${esc(tipParts.join(" · "))}">
-                <div class="drv-cloud-ic p115-ex-ic"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
+                <div class="drv-cloud-ic p115-ic"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
                 <div class="drv-cloud-meta">
-                    <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span>${esc(a.name)}</span></div>
-                    <div class="drv-cloud-sub"><span class="cl-ptag p115-ex">115</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(subTxt)}</span></div>
+                    <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span class="drv-cloud-name-txt">${esc(a.name)}</span>${vipBadge}</div>
+                    <div class="drv-cloud-sub"><span class="drv-cloud-sub-txt">${esc(subTxt)}</span></div>
                 </div>
-                <button class="drv-cloud-gear" type="button" data-clcfg="p115" data-p115id="${a.id}" title="查看账号信息与设置">${ic("settings")}</button>
+                <button class="drv-cloud-gear" type="button" data-clcfg="p115" data-p115id="${a.id}" title="账号详情与设置">${ic("settings")}</button>
             </div>`;
         }
 
@@ -809,8 +846,8 @@
             html += `<div class="drv-cloud-item ${on ? "on" : ""}" data-clsrc="gd" data-clid="${drv.id}" title="${esc(drv.email || drv.name)}">
                 <div class="drv-cloud-ic">${C ? C.GD_SVG : ic("cloud")}</div>
                 <div class="drv-cloud-meta">
-                    <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span>${esc(drv.name)}</span></div>
-                    <div class="drv-cloud-sub">${ptag}${drv.email ? `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(drv.email)}</span>` : ""}</div>
+                    <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span class="drv-cloud-name-txt">${esc(drv.name)}</span></div>
+                    <div class="drv-cloud-sub">${ptag}${drv.email ? `<span class="drv-cloud-sub-txt">${esc(drv.email)}</span>` : ""}</div>
                 </div>
                 <button class="drv-cloud-gear" type="button" data-clcfg="gd" data-clid="${drv.id}" title="配置云盘与代理">${ic("settings")}</button>
             </div>`;
@@ -826,8 +863,8 @@
                 html += `<div class="drv-cloud-item ${on ? "on" : ""}" data-clsrc="mount" data-mtid="${m.id}" title="${esc(sum || m.name)}">
                     <div class="drv-cloud-ic mt-${esc(m.kind)}">${icHtml}</div>
                     <div class="drv-cloud-meta">
-                        <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span>${esc(m.name)}</span></div>
-                        <div class="drv-cloud-sub">${bdg}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sum)}</span></div>
+                        <div class="drv-cloud-name"><span class="cl-dot ${dotCls}"></span><span class="drv-cloud-name-txt">${esc(m.name)}</span></div>
+                        <div class="drv-cloud-sub">${bdg}<span class="drv-cloud-sub-txt">${esc(sum)}</span></div>
                     </div>
                     <button class="drv-cloud-gear" type="button" data-clcfg="mount" data-mtid="${m.id}" title="配置挂载存储">${ic("settings")}</button>
                 </div>`;
@@ -843,6 +880,14 @@
         $("#drvShell").classList.toggle("mode-mount", mt);
         $("#drv115Nav").style.display = (gd || mt) ? "none" : "";
         const isAny115Now = !gd && !mt;
+        const sub115Title = $("#drv115SubTitle");
+        if (sub115Title && isAny115Now) {
+            const lbl = isP115()
+                ? ((curP115Obj() && curP115Obj().name) || "115 网盘")
+                : masterDisplayName();
+            sub115Title.textContent = lbl;
+            sub115Title.title = lbl;
+        }
         const stSc = $("#drvStarShortcut");
         if (stSc) stSc.style.display = isAny115Now ? "" : "none";
         const offSc = $("#drvOfflineShortcut");
@@ -1066,15 +1111,11 @@
 
     function renderGdRailHeader(drv) {
         if (!drv) return;
-        const C = window.HubClouds;
-        $("#drvGdHead").innerHTML = `
-            <div class="drv-gd-head-txt">
-                <b title="${esc(drv.name)}">${esc(drv.name)}</b>
-                <span title="${esc(drv.email || "")}">${esc(drv.email || "未测试获取邮箱")}</span>
-            </div>
-            <button class="drv-ins-mini-btn" type="button" id="drvGdCfgQuick" title="云盘与代理配置">${ic("settings")}</button>`;
-        const qb = $("#drvGdCfgQuick");
-        if (qb && C) qb.onclick = () => C.openGDriveModal(drv.id);
+        const tEl = $("#drvGdSubTitle");
+        if (tEl) {
+            tEl.textContent = drv.name || "Google Drive";
+            tEl.title = drv.email ? `${drv.name} (${drv.email})` : (drv.name || "");
+        }
 
         const q = drv.quota || {};
         if (q.limit > 0) {
@@ -1156,10 +1197,29 @@
         if (!D.cdTimer) D.cdTimer = setInterval(tick, 1000);
     }
 
+    let _masterShortcutsPromise = null;
+    function ensureMasterShortcuts() {
+        if (D.shortcuts) return Promise.resolve(D.shortcuts);
+        if (_masterShortcutsPromise) return _masterShortcutsPromise;
+        _masterShortcutsPromise = api("/api/drive/shortcuts").then((md) => {
+            if (md) {
+                D.shortcuts = md;
+                renderCloudList();
+                if ($("#drvAccPop").classList.contains("show") && $("#drvAccPop").dataset.mode !== "p115") {
+                    renderAccPop();
+                }
+            }
+            return md;
+        }).catch(() => null).finally(() => { _masterShortcutsPromise = null; });
+        return _masterShortcutsPromise;
+    }
+
     // ============================================================ 115 快捷栏 & 账号浮窗
     async function loadShortcuts() {
         const px = isP115();
         const targetId = px ? D.src.p115Id : 0;
+        // 若刷新页面时停留在附加 115 / GD / 本地挂载，仍并发补拉 0-API 主账号状态，防止左侧主账号误显红点「未登录」
+        if (px && !D.shortcuts) ensureMasterShortcuts();
         const d = await api(px ? `/api/p115/${targetId}/shortcuts` : "/api/drive/shortcuts");
         if (px) {
             D.p115Shortcuts[targetId] = d;
@@ -1169,22 +1229,13 @@
             if (isP115()) return;
         }
         const pf = d.profile || {};
-        const displayNick = pf.user_name || (d.configured ? (d.provider_label || "115 网盘") : "尚未登录");
-        $("#drvProvName").textContent = px ? ((curP115Obj() && curP115Obj().name) || displayNick) : displayNick;
-        $("#drvProvSub").textContent = d.configured
-            ? (px ? (`${pf.user_name ? pf.user_name + " · " : ""}${pf.uid_masked || d.uid_masked || "115"}`) : (`115 网盘 · ${pf.uid_masked || d.uid_masked || "主账号"}`))
-            : (px ? "点击配置 115 账号凭据" : "点击扫码登录 115 主账号");
-        const vm = $("#drvVipMini");
-        if (vm) {
-            if (pf.vip_level) {
-                vm.textContent = pf.vip_level.replace(/^长期/, "").slice(0, 6) || "VIP";
-                vm.style.display = "inline-flex";
-            } else if (pf.vip_active) {
-                vm.textContent = "VIP";
-                vm.style.display = "inline-flex";
-            } else {
-                vm.style.display = "none";
-            }
+        const displayNick = px
+            ? ((curP115Obj() && curP115Obj().name) || pf.user_name || d.provider_label || "115 网盘")
+            : masterDisplayName();
+        const subTitleEl = $("#drv115SubTitle");
+        if (subTitleEl) {
+            subTitleEl.textContent = displayNick;
+            subTitleEl.title = displayNick;
         }
 
         const maps = px ? [] : (d.mappings || []);
@@ -1222,40 +1273,94 @@
         if (d.cooldown > 0) setCooldown(d.cooldown);
     }
 
-    function renderAccPop() {
-        const d = D.shortcuts || {};
-        const pf = d.profile || {};
-        const sp = d.space || {};
-        const pct = sp.total > 0 ? Math.min(100, (sp.used / sp.total) * 100) : 0;
-        const vipTxt = pf.vip_level || (pf.vip_active ? "VIP 会员" : "普通用户");
-        const vipCls = (pf.vip_level || pf.vip_active) ? "" : "off";
-        const expTxt = pf.vip_expire_text || (pf.vip_active ? "有效" : "未开通");
-        const spLine = sp.total > 0
-            ? `已用 ${fmtBytes(sp.used)} / 总 ${fmtBytes(sp.total)}（剩 ${fmtBytes(sp.remaining || Math.max(0, sp.total - sp.used))}）`
+    function render115AccPopCore(o) {
+        const pct = o.spTotal > 0 ? Math.min(100, (o.spUsed / o.spTotal) * 100) : 0;
+        const spLine = o.spTotal > 0
+            ? `已用 ${fmtBytes(o.spUsed)} / 总 ${fmtBytes(o.spTotal)}（剩 ${fmtBytes(o.spRemain)}）`
             : "点击右侧图标刷新网盘空间";
-
-        $("#drvAccPop").innerHTML = `
+        const rateVal = Number(o.rate || 2);
+        const rateTxt = Number.isInteger(rateVal) ? String(rateVal) : rateVal.toFixed(1).replace(/\.0$/, "");
+        const stBadge = o.statusErr
+            ? `<span class="badge b-red">凭据异常</span>`
+            : (o.openReady
+                ? `<span class="badge b-green">OpenAPI 就绪</span>`
+                : `<span class="badge b-amber">纯 Cookie</span>`);
+        const authRow = o.authDisabled
+            ? ""
+            : (o.authConfigured
+                ? `<button type="button" data-p115act="auth">${ic("shield")}<span>续登母端 Cookie</span><span class="r ok">已配置${o.authApp ? " · " + esc(o.authApp) : ""}</span></button>`
+                : `<button type="button" data-p115act="auth">${ic("shield")}<span>续登母端 Cookie</span><span class="r">未配置</span></button>`);
+        const rateOpts = [1, 1.5, 2, 2.5, 3];
+        const pop = $("#drvAccPop");
+        pop.dataset.mode = o.isExtra ? "p115" : "master";
+        pop.dataset.p115id = o.isExtra ? String(o.aid) : "";
+        pop.innerHTML = `
             <div class="drv-acc-head">
-                <span class="drv-acc-name" title="${esc(pf.user_name || "115 主账号")}">${esc(pf.user_name || "115 主账号")}</span>
-                ${pf.uid_masked ? `<span class="drv-acc-uid">&lt;${esc(pf.uid_masked)}&gt;</span>` : ""}
-                <span class="drv-acc-vip ${vipCls}">◆ ${esc(vipTxt)}</span>
+                <span class="drv-acc-name" title="${esc(o.headTitle)}">${esc(o.dispName)}</span>
+                ${o.uidMasked ? `<span class="drv-acc-uid">&lt;${esc(o.uidMasked)}&gt;</span>` : ""}
+                <span class="drv-acc-vip ${o.vipCls}" title="${esc(o.vipTip || "")}">◆ ${esc(o.vipTxt)}</span>
             </div>
             <div>
                 <div class="drv-acc-sp-row">
                     <span>${esc(spLine)}</span>
-                    <button class="drv-ins-mini-btn" id="drvAccRefBtn" type="button" title="联网刷新账号、VIP 与空间">${ic("refresh")}</button>
+                    <button class="drv-ins-mini-btn" type="button" data-p115act="refresh" title="联网刷新账号、VIP 与空间">${ic("refresh")}</button>
                 </div>
                 <div class="drv-acc-sp-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
             </div>
             <div class="drv-acc-exp">
-                <span>VIP 有效期：<b>${esc(expTxt)}</b></span>
-                <span class="badge ${pf.open_ready ? "b-green" : "b-amber"}">${pf.open_ready ? "OpenAPI 就绪" : "纯 Cookie"}</span>
+                <span>API 速率：<b>${esc(rateTxt)} 次/秒</b></span>
+                ${stBadge}
+            </div>
+            <div class="drv-acc-ren-box" id="drvAccRenRow" style="display:none">
+                <input class="input" id="drvAccRenInp" maxlength="40" placeholder="${o.isExtra ? "输入新的显示名称" : "输入显示名称（留空恢复「115 主账号」）"}" value="${esc(o.dispName)}">
+                <div class="drv-acc-ren-btns">
+                    <button class="btn btn-ghost btn-xs" type="button" id="drvAccRenCancel">取消</button>
+                    <button class="btn btn-primary btn-xs" type="button" id="drvAccRenSave">保存</button>
+                </div>
+            </div>
+            <div class="drv-acc-ren-box" id="drvAccRateRow" style="display:none">
+                <div style="font-size:12px;color:var(--text-2)">选择 API 请求速率上限（次/秒，防风控建议 ≤ 3）</div>
+                <div class="drv-acc-rate-pills">
+                    ${rateOpts.map((v) => `<button type="button" class="drv-rate-pill${Math.abs(rateVal - v) < 0.05 ? " on" : ""}" data-setrate="${v}">${v} 次/秒</button>`).join("")}
+                </div>
             </div>
             <div class="drv-acc-acts">
-                <button type="button" data-accact="relogin">${ic("key")}<span>扫码切换 / 重登主账号</span><span class="r">115</span></button>
-                <button type="button" data-accact="auth">${ic("shield")}<span>配置续登母端 Cookie</span><span class="r">防掉线</span></button>
-                <button type="button" data-accact="pool">${ic("server")}<span>前往账号与缓存管理</span><span class="r">→</span></button>
+                <button type="button" data-p115act="rename">${ic("edit")}<span>修改显示名称</span><span class="r">${esc(o.dispName)}</span></button>
+                <button type="button" data-p115act="relogin">${ic("key")}<span>扫码切换 / 更换凭据</span><span class="r">${esc(o.app || "115")}</span></button>
+                ${authRow}
+                <button type="button" data-p115act="rate">${ic("settings")}<span>API 速率设置</span><span class="r">${esc(rateTxt)} 次/秒</span></button>
+                <button type="button" data-p115act="pool">${ic("server")}<span>前往账号与缓存管理</span><span class="r">→</span></button>
+                <button type="button" class="danger-item" data-p115act="remove">${ic("trash")}<span>移除此账号</span><span class="r">解绑</span></button>
             </div>`;
+    }
+
+    function renderAccPop() {
+        const d = D.shortcuts || {};
+        const pf = d.profile || {};
+        const sp = d.space || {};
+        const mDisp = masterDisplayName();
+        const vipTxt = pf.vip_level || (pf.vip_active ? "VIP 会员" : "普通用户");
+        const expTxt = pf.vip_expire_text || (pf.vip_active ? "有效" : "");
+        render115AccPopCore({
+            isExtra: false,
+            aid: 0,
+            dispName: mDisp,
+            headTitle: pf.user_name && pf.user_name !== mDisp ? `${mDisp} · ${pf.user_name}` : (pf.user_name || mDisp),
+            uidMasked: pf.uid_masked || d.uid_masked || "",
+            vipTxt,
+            vipCls: (pf.vip_level || pf.vip_active) ? "" : "off",
+            vipTip: expTxt ? `VIP 有效期：${expTxt}` : "",
+            spTotal: Number(sp.total || 0),
+            spUsed: Number(sp.used || 0),
+            spRemain: Number(sp.remaining || Math.max(0, Number(sp.total || 0) - Number(sp.used || 0))),
+            rate: Number(pf.rate || 3),
+            openReady: !!pf.open_ready,
+            statusErr: false,
+            app: pf.app || "",
+            authDisabled: !!pf.auth_disabled,
+            authConfigured: !!pf.auth_configured,
+            authApp: pf.auth_app || "",
+        });
     }
 
     function renderP115AccPop(aid) {
@@ -1264,40 +1369,26 @@
         if (!a) return;
         const total = Number(a.space_total || 0);
         const remain = Number(a.space_remain || 0);
-        const used = total > 0 ? Math.max(0, total - remain) : 0;
-        const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
-        const vipTxt = a.vip_label || "普通用户 / 未刷新";
-        const vipCls = a.vip_label ? "" : "off";
-        const spLine = total > 0
-            ? `已用 ${fmtBytes(used)} / 总 ${fmtBytes(total)}（剩 ${fmtBytes(remain)}）`
-            : "点击右侧图标刷新网盘空间";
-        const stBadge = a.status === "ok"
-            ? `<span class="badge b-green">连接正常</span>`
-            : (a.status === "error" ? `<span class="badge b-red">凭据异常</span>` : `<span class="badge b-gray">待校验</span>`);
-
-        const pop = $("#drvAccPop");
-        pop.dataset.mode = "p115";
-        pop.dataset.p115id = String(aid);
-        pop.innerHTML = `
-            <div class="drv-acc-head">
-                <span class="drv-acc-name" title="${esc(a.user_name || a.name)}">${esc(a.name)}${a.user_name && a.user_name !== a.name ? ` · ${esc(a.user_name)}` : ""}</span>
-                ${a.uid_masked ? `<span class="drv-acc-uid">&lt;${esc(a.uid_masked)}&gt;</span>` : ""}
-                <span class="drv-acc-vip ${vipCls}">◆ ${esc(vipTxt)}</span>
-            </div>
-            <div>
-                <div class="drv-acc-sp-row">
-                    <span>${esc(spLine)}</span>
-                    <button class="drv-ins-mini-btn" id="drvP115AccRefBtn" type="button" data-p115ref="${aid}" title="联网刷新账号、VIP 与空间">${ic("refresh")}</button>
-                </div>
-                <div class="drv-acc-sp-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
-            </div>
-            <div class="drv-acc-exp">
-                <span>API 速率：<b>${esc(a.rate || 2)} 次/秒</b></span>
-                ${stBadge}
-            </div>
-            <div class="drv-acc-acts">
-                <button type="button" data-p115cfg="${aid}">${ic("settings")}<span>配置账号 / 更换凭据 / 移除</span><span class="r">115</span></button>
-            </div>`;
+        render115AccPopCore({
+            isExtra: true,
+            aid: Number(a.id),
+            dispName: a.name,
+            headTitle: a.user_name && a.user_name !== a.name ? `${a.name} · ${a.user_name}` : a.name,
+            uidMasked: a.uid_masked || "",
+            vipTxt: a.vip_label || "普通用户",
+            vipCls: a.vip_label ? "" : "off",
+            vipTip: "",
+            spTotal: total,
+            spUsed: total > 0 ? Math.max(0, total - remain) : 0,
+            spRemain: remain,
+            rate: Number(a.rate || 2),
+            openReady: !!a.open_ready,
+            statusErr: a.status === "error",
+            app: a.app || "",
+            authDisabled: false,
+            authConfigured: !!a.auth_configured,
+            authApp: a.auth_app || "",
+        });
     }
 
     function toggleP115AccPop(anchorEl, aid) {
@@ -1307,7 +1398,8 @@
             return;
         }
         renderP115AccPop(aid);
-        const r = anchorEl.getBoundingClientRect();
+        const ref = anchorEl || $(`#drvCloudList [data-clcfg='p115'][data-p115id='${aid}']`) || $("#drvRail");
+        const r = ref.getBoundingClientRect();
         pop.classList.add("show");
         const pw = pop.offsetWidth || 320, ph = pop.offsetHeight || 220;
         pop.style.left = Math.min(window.innerWidth - pw - 12, Math.max(12, r.left)) + "px";
@@ -1323,7 +1415,8 @@
         pop.dataset.mode = "master";
         pop.dataset.p115id = "";
         renderAccPop();
-        const r = (anchorEl || $("#drvProvBtn")).getBoundingClientRect();
+        const ref = anchorEl || $("#drvCloudList [data-clcfg='115']") || $("#drvRail");
+        const r = ref.getBoundingClientRect();
         pop.classList.add("show");
         const pw = pop.offsetWidth || 320, ph = pop.offsetHeight || 260;
         const left = Math.min(window.innerWidth - pw - 12, Math.max(12, r.left));
@@ -7239,7 +7332,7 @@
 
     function listMoveTargets() {
         const out = [];
-        out.push({ key: "115", kind: "115", label: "115 主账号", tag: "115", readOnly: false });
+        out.push({ key: "115", kind: "115", label: masterDisplayName(), tag: "115", readOnly: false });
         const C = window.HubClouds;
         if (C) {
             (C.getP115Accounts ? C.getP115Accounts() : []).forEach((a) => {
@@ -8886,51 +8979,183 @@
         $("#drvGdJumpInp").addEventListener("keydown", (ev) => { if (ev.key === "Enter") jumpGdById(); });
 
         // 115 账号浮窗与映射目录
-        $("#drvProvBtn").onclick = (ev) => {
-            ev.stopPropagation();
-            if (isP115()) toggleP115AccPop($("#drvProvBtn"), D.src.p115Id);
-            else toggleAccPop($("#drvProvBtn"));
-        };
         $("#drvAccPop").addEventListener("click", async (ev) => {
-            const pRef = ev.target.closest("[data-p115ref]");
-            if (pRef) {
-                const aid = Number(pRef.dataset.p115ref);
-                pRef.innerHTML = ic("refresh", "spin");
+            const pop = $("#drvAccPop");
+            const isExtra = pop.dataset.mode === "p115";
+            const aid = isExtra ? Number(pop.dataset.p115id || 0) : 0;
+            const curExtraObj = () => (isExtra && window.HubClouds && window.HubClouds.getP115Account ? window.HubClouds.getP115Account(aid) : null);
+
+            if (ev.target.closest("#drvAccRenCancel")) {
+                const row = $("#drvAccRenRow");
+                if (row) row.style.display = "none";
+                return;
+            }
+            if (ev.target.closest("#drvAccRenSave")) {
+                const saveBtn = $("#drvAccRenSave");
+                const inp = $("#drvAccRenInp");
+                if (!saveBtn || !inp) return;
+                const val = inp.value.trim();
+                saveBtn.disabled = true;
                 try {
-                    const res = await api("/api/p115-accounts/test", { body: { id: aid } });
-                    if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
-                    renderCloudList();
-                    renderP115AccPop(aid);
-                    toast(res.ok ? "已刷新账号、VIP 与网盘空间" : ("刷新失败：" + (res.error || "")), res.ok ? "ok" : "err");
+                    if (!isExtra) {
+                        const res = await api("/api/master/display-name", { method: "PATCH", body: { name: val } });
+                        if (D.shortcuts) {
+                            D.shortcuts.display_name = res.display_name;
+                            D.shortcuts.provider_label = res.display_name;
+                        }
+                        await loadShortcuts().catch(() => {});
+                        renderCloudList();
+                        renderAccPop();
+                        toast(`显示名称已更新为「${res.display_name}」`, "ok");
+                    } else {
+                        if (!val) { toast("显示名称不能为空", "err"); inp.focus(); return; }
+                        const res = await api(`/api/p115-accounts/${aid}`, { method: "PATCH", body: { name: val } });
+                        if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                        renderCloudList();
+                        renderP115AccPop(aid);
+                        if (isP115() && Number(D.src.p115Id) === aid) await loadShortcuts().catch(() => {});
+                        toast(`显示名称已更新为「${(res.account && res.account.name) || val}」`, "ok");
+                    }
+                } catch (e) {
+                    toast(e.message || "修改名称失败", "err");
+                } finally {
+                    saveBtn.disabled = false;
+                }
+                return;
+            }
+
+            const rPill = ev.target.closest("[data-setrate]");
+            if (rPill) {
+                const nv = Number(rPill.dataset.setrate || 2);
+                try {
+                    if (!isExtra) {
+                        await api("/api/master/rate", { method: "PATCH", body: { rate: nv } });
+                        D.shortcuts = null;
+                        await ensureMasterShortcuts();
+                        renderAccPop();
+                    } else {
+                        await api(`/api/p115-accounts/${aid}`, { method: "PATCH", body: { rate: nv } });
+                        if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                        renderP115AccPop(aid);
+                    }
+                    toast(`API 速率已调整为 ${nv} 次/秒`, "ok");
+                } catch (e) {
+                    toast(e.message || "修改速率失败", "err");
+                }
+                return;
+            }
+
+            const actBtn = ev.target.closest("[data-p115act]");
+            if (!actBtn) return;
+            const act = actBtn.dataset.p115act;
+            if (act === "refresh") {
+                actBtn.disabled = true;
+                actBtn.innerHTML = ic("refresh", "spin");
+                try {
+                    if (!isExtra) {
+                        await api("/api/master/verify", { body: {} });
+                        D.shortcuts = null;
+                        await ensureMasterShortcuts();
+                        if (!isP115()) await loadShortcuts().catch(() => {});
+                        renderAccPop();
+                        toast("账号信息、VIP 与空间已刷新", "ok");
+                    } else {
+                        const res = await api("/api/p115-accounts/test", { body: { id: aid } });
+                        if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                        renderCloudList();
+                        renderP115AccPop(aid);
+                        toast(res.ok ? "已刷新账号、VIP 与网盘空间" : ("刷新失败：" + (res.error || "")), res.ok ? "ok" : "err");
+                    }
                 } catch (e) {
                     toast(e.message, "err");
-                    renderP115AccPop(aid);
+                    if (isExtra) renderP115AccPop(aid);
+                    else renderAccPop();
+                } finally {
+                    actBtn.disabled = false;
                 }
                 return;
             }
-            const pCfg = ev.target.closest("[data-p115cfg]");
-            if (pCfg) {
-                $("#drvAccPop").classList.remove("show");
-                if (window.HubClouds && window.HubClouds.openP115Modal) {
-                    window.HubClouds.openP115Modal(Number(pCfg.dataset.p115cfg));
+            if (act === "rename") {
+                const rr = $("#drvAccRateRow"); if (rr) rr.style.display = "none";
+                const row = $("#drvAccRenRow"), inp = $("#drvAccRenInp");
+                if (row && inp) {
+                    row.style.display = row.style.display === "none" ? "flex" : "none";
+                    if (row.style.display === "flex") { inp.focus(); inp.select(); }
                 }
                 return;
             }
-            const refBtn = ev.target.closest("#drvAccRefBtn");
-            if (refBtn) {
-                refBtn.disabled = true;
-                toast("正在刷新主账号、VIP 与网盘空间…", "info");
-                try { await api("/api/master/verify", { body: {} }); await loadShortcuts(); toast("主账号信息与空间已刷新", "ok"); }
-                catch (e) { toast(e.message, "err"); }
-                finally { refBtn.disabled = false; }
+            if (act === "rate") {
+                const rn = $("#drvAccRenRow"); if (rn) rn.style.display = "none";
+                const rr = $("#drvAccRateRow");
+                if (rr) rr.style.display = rr.style.display === "none" ? "flex" : "none";
                 return;
             }
-            const b = ev.target.closest("button[data-accact]");
-            if (!b) return;
-            $("#drvAccPop").classList.remove("show");
-            if (b.dataset.accact === "relogin") openMasterModal("work");
-            else if (b.dataset.accact === "auth") openMasterModal("auth");
-            else if (b.dataset.accact === "pool") go("pool");
+            pop.classList.remove("show");
+            if (act === "relogin") {
+                openMasterModal("work", isExtra ? curExtraObj() : null);
+            } else if (act === "auth") {
+                openMasterModal("auth", isExtra ? curExtraObj() : null);
+            } else if (act === "pool") {
+                go("pool");
+            } else if (act === "remove") {
+                if (!isExtra) {
+                    const nm = masterDisplayName();
+                    const ok = await confirmDlg(
+                        `移除「${nm}」`,
+                        `确定解绑并清除「<b>${esc(nm)}</b>」本地保存的工作 Cookie、续登母端与 OpenAPI 令牌？<br><span class="hint">绝不会删除任何本地 STRM、数据库记录或 115 云端文件，随时可重新扫码登录。</span>`,
+                        { danger: true, ok: "确认解绑" }
+                    );
+                    if (!ok) return;
+                    try {
+                        const res = await api("/api/master/credentials", { method: "DELETE" });
+                        if (res && res.master && typeof H.syncMasterUI === "function") H.syncMasterUI(res.master);
+                        D.shortcuts = null;
+                        await ensureMasterShortcuts();
+                        if (!isP115()) await loadShortcuts().catch(() => {});
+                        renderCloudList();
+                        toast(`已解绑「${nm}」`, "ok");
+                    } catch (e) {
+                        toast(e.message || "解绑失败", "err");
+                    }
+                } else {
+                    const a = curExtraObj();
+                    const nm = (a && a.name) || `115 #${aid}`;
+                    const ok = await confirmDlg(
+                        `移除「${nm}」`,
+                        `确定移除挂载账号「<b>${esc(nm)}</b>」并清理其本地凭据与缓存？<br><span class="hint">不会删除 115 云端文件。</span>`,
+                        { danger: true, ok: "确认移除" }
+                    );
+                    if (!ok) return;
+                    try {
+                        await api(`/api/p115-accounts/${aid}`, { method: "DELETE" });
+                        if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                        renderCloudList();
+                        if (isP115() && Number(D.src.p115Id) === aid) switchSource({ kind: "115" });
+                        toast(`已移除「${nm}」`, "ok");
+                    } catch (e) {
+                        if (e && e.data && e.data.need_force) {
+                            const ok2 = await confirmDlg(`强制移除「${nm}」`, `${esc(e.message)}<br><br>确定仍要强制移除？`, { danger: true, ok: "强制移除" });
+                            if (!ok2) return;
+                            try {
+                                await api(`/api/p115-accounts/${aid}?force=1`, { method: "DELETE" });
+                                if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                                renderCloudList();
+                                if (isP115() && Number(D.src.p115Id) === aid) switchSource({ kind: "115" });
+                                toast(`已移除「${nm}」`, "ok");
+                            } catch (e2) {
+                                toast((e2 && e2.message) || "强制移除失败", "err");
+                            }
+                        } else {
+                            toast(e.message || "移除失败", "err");
+                        }
+                    }
+                }
+            }
+        });
+        $("#drvAccPop").addEventListener("keydown", (ev) => {
+            if (!ev.target || ev.target.id !== "drvAccRenInp") return;
+            if (ev.key === "Enter") { ev.preventDefault(); $("#drvAccRenSave")?.click(); }
+            else if (ev.key === "Escape") { ev.preventDefault(); $("#drvAccRenCancel")?.click(); }
         });
 
         $("#drvRootShortcut").onclick = () => enterDir("0");
@@ -9781,8 +10006,11 @@
             if (!ev.target.closest("#drvMoreMenu") && !ev.target.closest("#drvMoreBtn")) closeMoreMenu();
             if (!ev.target.closest("#drvTabCtxMenu")) closeTabCtxMenu();
             if (!ev.target.closest("#drvFilterPop") && !ev.target.closest("#drvFilterBtn") && !ev.target.closest("#dpFilterBtn")) closeFilterPop();
-            if (!ev.target.closest("#drvAccPop") && !ev.target.closest("#drvProvBtn") && !ev.target.closest("[data-clcfg='115']") && !ev.target.closest("[data-clcfg='p115']")) {
-                $("#drvAccPop").classList.remove("show");
+            const evPath = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+            const popEl = $("#drvAccPop");
+            const inPop = !!(popEl && (evPath.includes(popEl) || ev.target.closest("#drvAccPop")));
+            if (!inPop && !ev.target.closest("[data-clcfg='115']") && !ev.target.closest("[data-clcfg='p115']")) {
+                if (popEl) popEl.classList.remove("show");
             }
         });
         document.addEventListener("keydown", handleDriveKeydown);
@@ -9904,6 +10132,7 @@
         metaLoadedAt = Date.now();
         await Promise.all([
             window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
+            ensureMasterShortcuts(),
             loadShortcuts().catch(() => {}),
             loadPins().catch(() => {}),
             window.HubMedia ? window.HubMedia.refreshStatus().catch(() => {}) : Promise.resolve(),
@@ -10198,10 +10427,21 @@
         markColumnsStale(!D.treeCached);
     }
 
-    async function onMasterSaved(role) {
+    async function onMasterSaved(role, extraAid) {
+        if (extraAid) {
+            D.insCache.clear();
+            renderCloudList();
+            if (isP115() && Number(D.src.p115Id) === Number(extraAid)) {
+                await loadShortcuts().catch(() => {});
+                if (role !== "auth") await fetchPage({ silent: true });
+            }
+            return;
+        }
         const prevUid = D.shortcuts ? String(D.shortcuts.uid_masked || "") : "";
         D.insCache.clear();
-        await loadShortcuts().catch(() => {});
+        D.shortcuts = null;
+        await ensureMasterShortcuts();
+        if (!isP115()) await loadShortcuts().catch(() => {});
         renderCloudList();
         if (role === "auth") return;
         const newUid = D.shortcuts ? String(D.shortcuts.uid_masked || "") : "";

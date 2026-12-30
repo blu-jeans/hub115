@@ -317,29 +317,60 @@
         };
     }
 
+    function jobWaitingCount(j) {
+        if (!j) return 0;
+        if (j.n_waiting !== undefined && j.n_waiting !== null) return Math.max(0, Number(j.n_waiting || 0));
+        return Math.max(
+            0,
+            Number(j.n_pending || 0) - Number(j.n_uploading || 0) - Number(j.n_need_upload || 0) - Number(j.n_quota_deferred || 0) - Number(j.n_uncertain || 0)
+        );
+    }
+
+    function jobDefaultDetailState(j) {
+        if (!j) return "all";
+        const isLiveOrPaused = ACTIVE_JOB_STATES.has(j.state) || j.state === "paused";
+        if (!isLiveOrPaused) return "all";
+        if (Number(j.n_uploading || 0) > 0) return "uploading";
+        if (jobWaitingCount(j) > 0) return "pending";
+        if (Number(j.n_need_upload || 0) > 0) return "need_upload";
+        if (Number(j.n_quota_deferred || 0) > 0) return "quota_deferred";
+        return "all";
+    }
+
+    function jobDetailTabsSpec(j) {
+        const nTotal = j ? Number(j.n_total || 0) : 0;
+        const nWait = jobWaitingCount(j);
+        const nRapidOk = j ? Math.max(0, Number(j.n_ok || 0) - Number(j.n_uploaded || 0)) : 0;
+        const nSkip = j ? Number(j.n_filtered || 0) : 0;
+        const nFailTot = j ? (Number(j.n_failed || 0) + Number(j.n_uncertain || 0)) : 0;
+        return [
+            ["all", "全部", nTotal],
+            ["pending", "待处理", nWait],
+            ["uploading", "正在上传", j ? Number(j.n_uploading || 0) : 0],
+            ["need_upload", "待实体上传", j ? Number(j.n_need_upload || 0) : 0],
+            ["quota_deferred", "配额延后", j ? Number(j.n_quota_deferred || 0) : 0],
+            ["rapid_ok", "秒传成功", nRapidOk],
+            ["uploaded_ok", "实体上传完成", j ? Number(j.n_uploaded || 0) : 0],
+            ["exists", "已存在", j ? Number(j.n_exists || 0) : 0],
+            ["miss", "未命中", j ? Number(j.n_miss || 0) : 0],
+            ["filtered", "已跳过", nSkip],
+            ["failed", "失败", nFailTot],
+        ];
+    }
+
     function updateJobDetailTabsInPlace(j) {
         const box = $("#tkJobDetailBox");
         if (!box || !j) return;
-        const nRapidOk = Math.max(0, Number(j.n_ok || 0) - Number(j.n_uploaded || 0));
-        const nFailTot = Number(j.n_failed || 0) + Number(j.n_uncertain || 0);
-        const tabCounts = {
-            all: ["全部", Number(j.n_total || 0)],
-            uploading: ["正在上传", Number(j.n_uploading || 0)],
-            need_upload: ["待实体上传", Number(j.n_need_upload || 0)],
-            quota_deferred: ["配额延后", Number(j.n_quota_deferred || 0)],
-            rapid_ok: ["秒传成功", nRapidOk],
-            uploaded_ok: ["实体上传完成", Number(j.n_uploaded || 0)],
-            exists: ["已存在", Number(j.n_exists || 0)],
-            miss: ["未命中", Number(j.n_miss || 0)],
-            failed: ["失败", nFailTot],
-        };
+        const map = new Map(jobDetailTabsSpec(j).map(([k, l, c]) => [k, [l, c]]));
         $$("[data-tkjdst]", box).forEach((btn) => {
             const k = btn.dataset.tkjdst;
-            const meta = tabCounts[k];
+            const meta = map.get(k);
             if (!meta) return;
             const [lbl, cnt] = meta;
-            const html = cnt > 0 ? `${lbl} <span class="mono" style="opacity:.78">${fmtNum(cnt)}</span>` : lbl;
+            const html = cnt > 0 ? `${lbl} <span class="mono" style="opacity:.82">${fmtNum(cnt)}</span>` : lbl;
             if (btn.innerHTML !== html) btn.innerHTML = html;
+            btn.classList.toggle("is-zero", k !== "all" && cnt === 0);
+            btn.classList.toggle("is-wait", k === "pending" && cnt > 0);
         });
     }
 
@@ -365,6 +396,101 @@
         const isDstLocal = dk === "local" || dk === "smb" || dk === "sftp";
         const isSrcLocal = sk === "local" || sk === "smb" || sk === "sftp";
         return { sk, dk, isDstLocal, isSrcLocal };
+    }
+
+    function _cleanEpPath(rawPath, storageName) {
+        let p = String(rawPath || "").trim();
+        if (!p) return "/";
+        // 去掉历史拼接的「115 主账号:/#GD」等前缀，避免和左侧网盘标签重复
+        const colonIdx = p.indexOf(":/");
+        if (colonIdx > 0 && colonIdx <= 28 && !p.startsWith("/")) {
+            p = p.slice(colonIdx + 1);
+        }
+        if (storageName && p === storageName) return "/";
+        return p.startsWith("/") ? p : ("/" + p);
+    }
+
+    function jobEndpointSummary(j, role) {
+        const opts = (j && j.options) || {};
+        const ep = role === "src"
+            ? ((j && j.src_endpoint) || opts.src_endpoint || {})
+            : ((j && j.dst_endpoint) || opts.dst_endpoint || {});
+        const kind = String(ep.kind || (role === "src" ? (j && j.src_kind) : (j && j.dst_kind)) || (role === "src" ? "gdrive" : "115")).toLowerCase();
+        // 图标已清晰标识网盘类型，文字区仅展示简洁的显示名称（不重复拼接 "115 ·" / "GD ·" / "本机 ·"）
+        const liveNm = String(ep.display_name || "").trim();
+        let storage = liveNm;
+        if (!storage) {
+            if (kind === "115") {
+                const aid = Number(ep.account_id || 0);
+                const accNm = String(ep.account_name || ep.drive_name || "").trim();
+                storage = aid > 0 ? (accNm || `副号 #${aid}`) : (accNm || "115 主账号");
+            } else if (kind === "gdrive") {
+                storage = String(ep.drive_name || (role === "src" ? (j && j.drive_name) : "") || "Google Drive").trim();
+            } else {
+                storage = String(ep.mount_name || ep.drive_name || kindLabel(kind)).trim();
+            }
+        }
+
+        let pathTxt = "";
+        let extra = "";
+        if (role === "src") {
+            const selItems = Array.isArray(opts.selected_items) && opts.selected_items.length
+                ? opts.selected_items
+                : (Array.isArray(j && j.src) ? j.src : []);
+            const rawP = String(ep.path || "").trim();
+            if (rawP && rawP !== storage && rawP !== ep.drive_name) {
+                pathTxt = _cleanEpPath(rawP, storage);
+            } else if (selItems.length === 1 && selItems[0] && selItems[0].name) {
+                pathTxt = _cleanEpPath(selItems[0].name, storage);
+            } else {
+                pathTxt = "/";
+            }
+            if (Array.isArray(opts.selected_items) && opts.selected_items.length) {
+                const firstNm = String(opts.selected_items[0].name || "").trim();
+                if (opts.selected_items.length > 1) {
+                    extra = `${firstNm || "已选项"} 等 ${opts.selected_items.length} 项`;
+                } else if (firstNm && !pathTxt.endsWith("/" + firstNm) && pathTxt !== "/" + firstNm) {
+                    extra = firstNm;
+                }
+            }
+        } else {
+            pathTxt = _cleanEpPath(ep.path || (j && j.dst_path) || "/", storage);
+        }
+        return { kind, storage, path: pathTxt, extra };
+    }
+
+    function jobDisplayTitle(j) {
+        const opts = (j && j.options) || {};
+        const rName = String((j && j.rule_name) || "").trim();
+        if (rName) return { isPlan: true, badge: "备份计划", title: rName };
+        if (j && j.rule_id) return { isPlan: true, badge: "备份计划", title: `计划 #${j.rule_id}` };
+        const actLbl = opts.move_delete_source
+            ? "手动跨盘移动"
+            : (opts.sync_mode === "sync" ? "手动镜像同步" : "手动复制 / 秒传");
+        return { isPlan: false, badge: "手动任务", title: actLbl };
+    }
+
+    function jobRouteHtml(j) {
+        const s = jobEndpointSummary(j, "src");
+        const d = jobEndpointSummary(j, "dst");
+        const sFull = `${s.storage}:${s.path}${s.extra ? ` (${s.extra})` : ""}`;
+        const dFull = `${d.storage}:${d.path}`;
+        const sCls = s.kind === "115" ? "k-115" : ((s.kind === "local" || s.kind === "smb" || s.kind === "sftp") ? "k-loc" : "k-gd");
+        const dCls = d.kind === "115" ? "k-115" : ((d.kind === "local" || d.kind === "smb" || d.kind === "sftp") ? "k-loc" : "k-gd");
+        return `<div class="rp-route">
+            <div class="rp-ep ${sCls}" title="${esc(sFull)}">
+                <span class="rp-ep-role">源</span>
+                <span class="rp-ep-cloud">${kindIcon(s.kind)}<b>${esc(s.storage)}</b></span>
+                <span class="rp-ep-path mono">${esc(s.path)}</span>
+                ${s.extra ? `<span class="rp-ep-extra" title="${esc(s.extra)}">${esc(s.extra)}</span>` : ""}
+            </div>
+            <span class="rp-route-arr" aria-hidden="true">→</span>
+            <div class="rp-ep ${dCls}" title="${esc(dFull)}">
+                <span class="rp-ep-role">目标</span>
+                <span class="rp-ep-cloud">${kindIcon(d.kind)}<b>${esc(d.storage)}</b></span>
+                <span class="rp-ep-path mono">${esc(d.path)}</span>
+            </div>
+        </div>`;
     }
 
     function jobTransferBadgesHtml(j) {
@@ -396,15 +522,21 @@
         const { dk, isDstLocal, isSrcLocal } = jobKinds(j);
         const nUp = Number(j.n_uploaded || 0);
         const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+        const nWaiting = jobWaitingCount(j);
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);
         const nQdef = Number(j.n_quota_deferred || 0);
         const nUncertain = Number(j.n_uncertain || 0);
+        const nTotal = Number(j.n_total || 0);
+        const nDone = Number(j.n_done || 0);
+        const nRemain = Math.max(0, nTotal - nDone);
+        const pctStr = nTotal > 0 ? `${Math.min(100, (nDone / nTotal) * 100).toFixed(1)}%` : (j.state === "done" ? "100%" : "0%");
         const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
         const doneVerb = isDstLocal ? (isSrcLocal ? "复制完成" : "下载完成") : (dk === "115" ? "实体上传完成" : "上传完成");
         const actVerb = isDstLocal ? (isSrcLocal ? "复制中" : "下载中") : "正在上传";
         const waitVerb = isDstLocal ? (isSrcLocal ? "待复制" : "待下载") : "待上传";
-        return (dk === "115" ? `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>` : "")
+        return (nWaiting ? `<span class="st-wt">待处理 <b>${fmtNum(nWaiting)}</b></span>` : "")
+            + (dk === "115" ? `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>` : "")
             + (nUp ? `<span class="st-up">${doneVerb} <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
             + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
             + (nUploading ? `<span class="st-up">${actVerb} <b>${fmtNum(nUploading)}</b></span>` : "")
@@ -415,7 +547,7 @@
             + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
             + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
             + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
-            + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+            + `<span class="mono hint" style="margin-left:auto">${fmtNum(nDone)}/${fmtNum(nTotal)} (${pctStr})${nRemain > 0 ? ` · 剩 ${fmtNum(nRemain)}` : ""}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
     }
 
     function jobStateBadge(j) {
@@ -439,11 +571,12 @@
         const nUncertain = Number(j.n_uncertain || 0);
         const nRetryableFail = Number(j.n_failed || 0) + nUncertain;
         const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
+        const nWaiting = jobWaitingCount(j);
         if (Number(j.n_total || 0) > 0) {
             const tot = Math.max(1, Number(j.n_total || 0));
             const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2);
             return {
-                title: `秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${nRetryableFail}`,
+                title: `待处理 ${nWaiting} · 秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${nRetryableFail}`,
                 html: `<i class="s-ok" style="width:${pct(nRapidOk)}%"></i>`
                     + `<i class="s-up" style="width:${pct(nUploaded)}%"></i>`
                     + `<i class="s-ex" style="width:${pct(j.n_exists)}%"></i>`
@@ -458,6 +591,45 @@
             title: "",
             html: `<i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i>`,
         };
+    }
+
+    function fmtStageSec(sec, running) {
+        const s = Math.max(0, Number(sec || 0));
+        if (s >= 3600) {
+            const h = Math.floor(s / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            return `${h}h${m}m${running ? "…" : ""}`;
+        }
+        if (s >= 60) {
+            const m = Math.floor(s / 60);
+            const rem = Math.floor(s % 60);
+            return `${m}m${rem}s${running ? "…" : ""}`;
+        }
+        return running ? `${Math.floor(s)}s…` : `${s.toFixed(1)}s`;
+    }
+
+    function jobStagesHtml(j) {
+        const list = (j && Array.isArray(j.stage_timings)) ? j.stage_timings : [];
+        if (!list.length) return "";
+        const isActive = ACTIVE_JOB_STATES.has(j.state);
+        const nowSec = Math.floor(Date.now() / 1000);
+        return list.map((st) => {
+            const isRun = isActive && st.state === "running";
+            const isStop = st.state === "stopped";
+            const elapsed = isRun && Number(st.started_at || 0) > 0
+                ? Math.max(0, nowSec - Number(st.started_at))
+                : Number(st.sec || 0);
+            const note = String(st.note || "").trim();
+            const shortNote = note ? note.split("·")[0].trim() : "";
+            const cls = isRun ? "rp-stg running" : (isStop ? "rp-stg stopped" : "rp-stg done");
+            const tip = `${st.label || st.key}：${fmtStageSec(elapsed, isRun)}${note ? `（${note}）` : ""}`;
+            return `<span class="${cls}" title="${esc(tip)}">`
+                + `${isRun ? '<i class="rp-stg-dot"></i>' : ""}`
+                + `<span>${esc(st.label || st.key)}</span>`
+                + `<b class="mono">${fmtStageSec(elapsed, isRun)}</b>`
+                + `${shortNote && shortNote.length <= 12 ? `<em class="rp-stg-note">${esc(shortNote)}</em>` : ""}`
+                + `</span>`;
+        }).join(`<span class="rp-stg-sep">›</span>`);
     }
 
     function jobSyncBarInner(j) {
@@ -556,6 +728,21 @@
             const statEl = $(`[data-tkjstat="${j.id}"]`);
             if (statEl) {
                 statEl.innerHTML = jobStatsHtml(j);
+            }
+
+            const curEl = $(`[data-tkjcur="${j.id}"]`);
+            if (curEl) {
+                const curTxt = isActive && j.current_name ? `当前：${j.current_name}` : "";
+                curEl.textContent = curTxt;
+                curEl.title = j.current_name || "";
+                curEl.style.display = curTxt ? "" : "none";
+            }
+
+            const stgEl = $(`[data-tkjstages="${j.id}"]`);
+            if (stgEl) {
+                const stgHtml = jobStagesHtml(j);
+                stgEl.innerHTML = stgHtml;
+                stgEl.style.display = stgHtml ? "" : "none";
             }
 
             const syncEl = $(`[data-tkjsync="${j.id}"]`);
@@ -661,7 +848,7 @@
         if (!T.openJobId) return;
         const jid = Number(T.openJobId);
         const oj = ((T.overview && T.overview.jobs) || []).find((x) => Number(x.id) === jid);
-        const ojSig = oj ? `${oj.state}:${oj.n_done}:${oj.n_total}:${oj.n_uploaded}:${oj.n_uploading}` : "";
+        const ojSig = oj ? `${oj.state}:${oj.n_done}:${oj.n_total}:${oj.n_waiting}:${oj.n_uploaded}:${oj.n_uploading}` : "";
         const isTerminal = !!(oj && !ACTIVE_JOB_STATES.has(oj.state));
         const totalEst = oj ? Number(oj.n_total || 0) : 0;
         const canCacheFull = totalEst > 0 && totalEst <= 2000;
@@ -803,7 +990,12 @@
         if (jSel) {
             const cur = String(T.filterJobId || 0);
             const opts = ['<option value="0">所有任务</option>'].concat(
-                jobs.map((j) => `<option value="${j.id}">#${j.id} ${esc(j.drive_name || "GD")} → ${esc(j.dst_path || j.dst_cid)}</option>`)
+                jobs.map((j) => {
+                    const t = jobDisplayTitle(j);
+                    const s = jobEndpointSummary(j, "src");
+                    const d = jobEndpointSummary(j, "dst");
+                    return `<option value="${j.id}">#${j.id} ${esc(t.title)} (${esc(s.storage)} → ${esc(d.storage)})</option>`;
+                })
             );
             const nextHtml = opts.join("");
             if (jSel.dataset.sig !== nextHtml) {
@@ -1010,12 +1202,19 @@
         else if (stF === "done") jobs = jobs.filter((j) => j.state === "done");
         else if (stF === "failed") jobs = jobs.filter((j) => j.state === "failed" || j.state === "cancelled");
         if (kw) {
-            jobs = jobs.filter((j) =>
-                String(j.drive_name || "").toLowerCase().includes(kw) ||
-                String(j.dst_path || "").toLowerCase().includes(kw) ||
-                String(j.current_name || "").toLowerCase().includes(kw) ||
-                String("#" + j.id).includes(kw)
-            );
+            jobs = jobs.filter((j) => {
+                const s = jobEndpointSummary(j, "src");
+                const d = jobEndpointSummary(j, "dst");
+                return String(j.rule_name || "").toLowerCase().includes(kw) ||
+                    String(j.drive_name || "").toLowerCase().includes(kw) ||
+                    String(j.dst_path || "").toLowerCase().includes(kw) ||
+                    s.storage.toLowerCase().includes(kw) ||
+                    s.path.toLowerCase().includes(kw) ||
+                    d.storage.toLowerCase().includes(kw) ||
+                    d.path.toLowerCase().includes(kw) ||
+                    String(j.current_name || "").toLowerCase().includes(kw) ||
+                    String("#" + j.id).includes(kw);
+            });
         }
 
         if (!jobs.length) {
@@ -1060,17 +1259,19 @@
 
         const syncInner = jobSyncBarInner(j);
         const syncBarHtml = `<div class="rp-sync-bar" data-tkjsync="${j.id}"${syncInner ? "" : ' style="display:none"'}>${syncInner}</div>`;
+        const stagesInner = jobStagesHtml(j);
+        const stagesBarHtml = `<div class="rp-stages" data-tkjstages="${j.id}"${stagesInner ? "" : ' style="display:none"'}>${stagesInner}</div>`;
         const aObj = jobActsHtml(j);
         const isDet = Number(T.openJobId) === Number(j.id);
         const dInfo = jobDurationInfo(j, isActive);
 
+        const titleMeta = jobDisplayTitle(j);
         return `<div class="card rp-card tk-job-card ${isActive ? "active" : ""}" data-tkjcard="${j.id}">
             <div class="rp-card-h">
                 <div class="rp-card-title">
                     <span class="mono hint">#${j.id}</span>
-                    <b>${esc(j.drive_name || "Google Drive")}</b>
-                    <span class="hint">→</span>
-                    <span class="rp-dst" title="${esc(j.dst_path || j.dst_cid)}">${esc(j.dst_path || j.dst_cid)}</span>
+                    <span class="rp-plan-tag${titleMeta.isPlan ? "" : " manual"}">${esc(titleMeta.badge)}</span>
+                    <b class="rp-plan-name">${esc(titleMeta.title)}</b>
                     ${jobTransferBadgesHtml(j)}
                     <span class="hint" style="font-size:11.5px">${opts.concurrency || 4} 线程 · 同名${esc(confLbl)}</span>
                     ${maps.length ? `<span class="badge b-green">Emby: ${esc(maps.join(","))}</span>` : ""}
@@ -1082,8 +1283,11 @@
                     <span class="mono hint" style="font-size:11.5px">${fmtShortTs(j.started_at || j.created_at)}</span>
                 </div>
             </div>
+            ${jobRouteHtml(j)}
             ${segBar}
             <div class="rp-stats" data-tkjstat="${j.id}">${jobStatsHtml(j)}</div>
+            ${stagesBarHtml}
+            <div class="rp-cur mono" data-tkjcur="${j.id}" title="${esc(j.current_name || "")}"${isActive && j.current_name ? "" : ' style="display:none"'}>${isActive && j.current_name ? `当前：${esc(j.current_name)}` : ""}</div>
             ${syncBarHtml}
             <div class="rp-err" data-tkjerr="${j.id}"${j.error ? "" : ' style="display:none"'}>${esc(j.error || "")}</div>
             <div class="rp-acts" data-tkjacts="${j.id}" data-actsig="${esc(aObj.sig)}">${aObj.html}</div>
@@ -1149,23 +1353,14 @@
                 return;
             }
         }
-        const nRapidOk = oj ? Math.max(0, Number(oj.n_ok || 0) - Number(oj.n_uploaded || 0)) : 0;
-        const nFailTot = oj ? (Number(oj.n_failed || 0) + Number(oj.n_uncertain || 0)) : 0;
-        const cntOf = (n) => (oj && n > 0 ? ` <span class="mono" style="opacity:.78">${fmtNum(n)}</span>` : "");
-        const tabs = [
-            ["all", "全部", oj ? Number(oj.n_total || 0) : 0],
-            ["uploading", "正在上传", oj ? Number(oj.n_uploading || 0) : 0],
-            ["need_upload", "待实体上传", oj ? Number(oj.n_need_upload || 0) : 0],
-            ["quota_deferred", "配额延后", oj ? Number(oj.n_quota_deferred || 0) : 0],
-            ["rapid_ok", "秒传成功", nRapidOk],
-            ["uploaded_ok", "实体上传完成", oj ? Number(oj.n_uploaded || 0) : 0],
-            ["exists", "已存在", oj ? Number(oj.n_exists || 0) : 0],
-            ["miss", "未命中", oj ? Number(oj.n_miss || 0) : 0],
-            ["failed", "失败", nFailTot],
-        ];
+        const cntOf = (n) => (oj && n > 0 ? ` <span class="mono" style="opacity:.82">${fmtNum(n)}</span>` : "");
+        const tabs = jobDetailTabsSpec(oj);
         box.innerHTML = `
             <div class="rp-det-tabs">
-                ${tabs.map(([k, l, cnt]) => `<button type="button" class="${T.jobDetailState === k ? "on" : ""}" data-tkjdst="${k}">${l}${cntOf(cnt)}</button>`).join("")}
+                ${tabs.map(([k, l, cnt]) => {
+                    const cls = [T.jobDetailState === k ? "on" : "", k !== "all" && cnt === 0 ? "is-zero" : "", k === "pending" && cnt > 0 ? "is-wait" : ""].filter(Boolean).join(" ");
+                    return `<button type="button" class="${cls}" data-tkjdst="${k}">${l}${cntOf(cnt)}</button>`;
+                }).join("")}
             </div>
             <div class="rp-det-search">
                 <input class="input" id="tkJdSearch" placeholder="按文件名、目录或原因筛选…" value="${esc(T.jobDetailQ)}">
@@ -1262,7 +1457,7 @@
             }
             const fullP = (it.rel_dir ? it.rel_dir + "/" : "") + it.name;
             const jObj = jobById.get(Number(it.job_id));
-            const jSt = jObj ? jObj.state : "";
+            const jSt = (jObj && jObj.state) || it.job_state || "";
             const isAct = ACTIVE_JOB_STATES.has(jSt);
             const rowActs = [];
             if (isAct && jSt !== "cancelling") {
@@ -1275,6 +1470,10 @@
                 rowActs.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="retry_failed" data-jid="${it.job_id}">重试失败</button>`);
             } else if (!isAct && it.state === "miss") {
                 rowActs.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${it.job_id}">重试未命中</button>`);
+            }
+            const isRunningJob = jSt === "scanning" || jSt === "running" || jSt === "waiting_sync";
+            if (T.tab === "queue" && !isRunningJob) {
+                rowActs.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkdismiss="${it.id}" data-tknm="${esc(it.name)}">移除</button>`);
             }
             rowActs.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkopenjob="${it.job_id}">明细</button>`);
             return `<tr class="${it.state === "uploading" ? "tk-row-live" : ""}">
@@ -1417,6 +1616,23 @@
                     return;
                 }
 
+                const disBtn = ev.target.closest("[data-tkdismiss]");
+                if (disBtn) {
+                    const iid = Number(disBtn.dataset.tkdismiss || 0);
+                    const nm = disBtn.dataset.tknm || ("#" + iid);
+                    if (!iid) return;
+                    const ok = await confirmDlg("移出待传队列", `确定将「${esc(nm)}」移出待上传队列？不会删除源端或目标端文件。`, { danger: true, ok: "确认移除" });
+                    if (!ok) return;
+                    try {
+                        await api(`/api/tasks/items/${iid}/dismiss`, { body: {} });
+                        toast("已移出待传队列", "ok");
+                        await refreshAll();
+                    } catch (err) {
+                        toast(err.message || "移除失败", "err");
+                    }
+                    return;
+                }
+
                 const actBtn = ev.target.closest("[data-tkact]");
                 if (!actBtn) return;
                 const act = actBtn.dataset.tkact;
@@ -1428,8 +1644,9 @@
                             T.openJobId = 0;
                             renderBody();
                         } else {
+                            const targetJ = ((T.overview && T.overview.jobs) || []).find((x) => Number(x.id) === jid);
                             T.openJobId = jid;
-                            T.jobDetailState = "all";
+                            T.jobDetailState = jobDefaultDetailState(targetJ);
                             T.jobDetailQ = "";
                             T.jobDetailPage = 1;
                             renderBody();

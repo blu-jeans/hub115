@@ -695,7 +695,7 @@ class PlaybackRouter:
                         file_name=ref.name,
                         user_agent=ua,
                         client_type=ctype,
-                        fetcher=lambda: self._fetch_link(target_api, new_pc, ua),
+                        fetcher=lambda: self._fetch_link(target_api, new_pc, ua, file_name=ref.name),
                     )
                     return lnk, h2, "PROBE"
                 if still is not None:
@@ -717,7 +717,7 @@ class PlaybackRouter:
                     file_name=ref.name,
                     user_agent=ua,
                     client_type=ctype,
-                    fetcher=lambda: self._fetch_link(target_api, new_pc2, ua),
+                    fetcher=lambda: self._fetch_link(target_api, new_pc2, ua, file_name=ref.name),
                 )
                 return lnk2, h3, tier2
 
@@ -730,7 +730,7 @@ class PlaybackRouter:
                     file_name=ref.name,
                     user_agent=ua,
                     client_type=ctype,
-                    fetcher=lambda: self._fetch_link(target_api, worker_pc, ua),
+                    fetcher=lambda: self._fetch_link(target_api, worker_pc, ua, file_name=ref.name),
                 )
             except BatchFatalError as exc:
                 self.accounts.mark_auth_failed(target_acc.id, str(exc))
@@ -807,8 +807,12 @@ class PlaybackRouter:
             if reserved_acc_id is not None:
                 self.sessions.release_reservation(reserved_acc_id)
 
-    def _fetch_link(self, api: Any, pickcode: str, ua: str) -> DirectLink:
-        url_obj = api.get_download_url(pickcode, user_agent=ua, strict=True)
+    def _fetch_link(self, api: Any, pickcode: str, ua: str, *, file_name: str = "") -> DirectLink:
+        play_fn = getattr(api, "get_play_download_url", None)
+        if callable(play_fn) and (isinstance(api, object) and callable(getattr(type(api), "get_play_download_url", None))):
+            url_obj = play_fn(pickcode, user_agent=ua, file_name=file_name, strict=True)
+        else:
+            url_obj = api.get_download_url(pickcode, user_agent=ua, strict=True)
         url_str = str(url_obj or "").strip()
         if not url_str or not url_str.startswith(("http://", "https://")):
             raise RuntimeError(f"115 未返回有效直链 (pickcode={pickcode})")

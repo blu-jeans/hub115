@@ -17,6 +17,7 @@ import base64
 import collections
 import gzip
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -32,7 +33,7 @@ import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from .cipher import ecdh_aes_decrypt, make_upload_payload, rsa_decrypt, rsa_encrypt
+from .cipher import ecdh_aes_decrypt, ecdh_encode_token, make_upload_payload, rsa_decrypt, rsa_encrypt
 from .errors import BatchError, HttpApiError
 from .pickcode import get_stable_point, to_id, to_pickcode
 from .recycle import RB_MAX_LIMIT, TID_JOINED_RE, validate_tids
@@ -85,7 +86,10 @@ class _KeepAlivePool:
 
     def __init__(self, *, max_idle: int = 4, idle_ttl: float = 15.0):
         self._lock = threading.Lock()
-        self._idle: dict[tuple[str, str, int, Optional[tuple[str, int]]], collections.deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._idle: dict[
+            tuple[str, str, int, Optional[tuple[str, int, Optional[str]]]],
+            collections.deque[tuple[http.client.HTTPConnection, float]],
+        ] = {}
         self._max_idle = max(1, int(max_idle))
         self._idle_ttl = max(3.0, float(idle_ttl))
         try:
@@ -93,7 +97,7 @@ class _KeepAlivePool:
         except Exception:
             self._proxies = {}
 
-    def _resolve_proxy(self, scheme: str, host: str) -> Optional[tuple[str, int]]:
+    def _resolve_proxy(self, scheme: str, host: str) -> Optional[tuple[str, int, Optional[str]]]:
         raw = self._proxies.get(scheme) or self._proxies.get("all") or ""
         if not raw:
             return None
@@ -104,7 +108,13 @@ class _KeepAlivePool:
             pass
         pu = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
         if pu.hostname:
-            return (pu.hostname, int(pu.port or (443 if pu.scheme == "https" else 80)))
+            auth_hdr: Optional[str] = None
+            if pu.username is not None or pu.password is not None:
+                user = urllib.parse.unquote(pu.username or "")
+                pwd = urllib.parse.unquote(pu.password or "")
+                tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+                auth_hdr = f"Basic {tok}"
+            return (pu.hostname, int(pu.port or (443 if pu.scheme == "https" else 80)), auth_hdr)
         return None
 
     @staticmethod
@@ -123,7 +133,7 @@ class _KeepAlivePool:
         scheme: str,
         host: str,
         port: int,
-        proxy: Optional[tuple[str, int]],
+        proxy: Optional[tuple[str, int, Optional[str]]],
         timeout: float,
     ) -> http.client.HTTPConnection:
         if proxy is not None:
@@ -131,7 +141,8 @@ class _KeepAlivePool:
                 c: http.client.HTTPConnection = http.client.HTTPSConnection(
                     proxy[0], proxy[1], timeout=timeout, context=_SSL_CTX
                 )
-                c.set_tunnel(host, port)
+                tun_hdrs = {"Proxy-Authorization": proxy[2]} if proxy[2] else None
+                c.set_tunnel(host, port, headers=tun_hdrs)
                 return c
             return http.client.HTTPConnection(proxy[0], proxy[1], timeout=timeout)
         if scheme == "https":
@@ -140,7 +151,7 @@ class _KeepAlivePool:
 
     def _acquire(
         self,
-        key: tuple[str, str, int, Optional[tuple[str, int]]],
+        key: tuple[str, str, int, Optional[tuple[str, int, Optional[str]]]],
         timeout: float,
     ) -> tuple[http.client.HTTPConnection, bool]:
         now = time.monotonic()
@@ -163,7 +174,9 @@ class _KeepAlivePool:
         scheme, host, port, proxy = key
         return self._new_conn(scheme, host, port, proxy, timeout), False
 
-    def _release(self, key: tuple[str, str, int, Optional[tuple[str, int]]], conn: http.client.HTTPConnection) -> None:
+    def _release(
+        self, key: tuple[str, str, int, Optional[tuple[str, int, Optional[str]]]], conn: http.client.HTTPConnection
+    ) -> None:
         with self._lock:
             dq = self._idle.setdefault(key, collections.deque())
             if len(dq) >= self._max_idle:
@@ -204,13 +217,17 @@ class _KeepAlivePool:
         proxy = self._resolve_proxy(scheme, host)
         key = (scheme, host, port, proxy)
         req_target = (url if (proxy is not None and scheme == "http") else ((pu.path or "/") + ("?" + pu.query if pu.query else "")))
+        send_headers = headers
+        if proxy is not None and scheme == "http" and proxy[2] and not any(k.lower() == "proxy-authorization" for k in headers):
+            send_headers = dict(headers)
+            send_headers["Proxy-Authorization"] = proxy[2]
 
         # reuse=False 用于不可重放的写请求：新建连接，断连时绝不换连接重发
         conn, reused = self._acquire(key, timeout) if reuse else (self._new_conn(scheme, host, port, proxy, timeout), False)
         try:
             try:
-                conn.request(method, req_target, body=body, headers=headers)
-            except (BrokenPipeError, ConnectionResetError, http.client.RemoteDisconnected):
+                conn.request(method, req_target, body=body, headers=send_headers)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
                 if not reused:
                     raise
                 try:
@@ -218,7 +235,7 @@ class _KeepAlivePool:
                 except Exception:
                     pass
                 conn = self._new_conn(scheme, host, port, proxy, timeout)
-                conn.request(method, req_target, body=body, headers=headers)
+                conn.request(method, req_target, body=body, headers=send_headers)
             resp = conn.getresponse()
             raw = resp.read()
             status = int(resp.status)
@@ -240,11 +257,154 @@ class _KeepAlivePool:
             raise
 
 
+    def send_bounded(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: Optional[bytes] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: float = 20.0,
+        max_bytes: Optional[int] = None,
+        reuse: bool = True,
+        follow_redirects: int = 0,
+    ) -> tuple[int, str, Any, bytes]:
+        """支持按字节上限读取与安全跟随重定向的 Keep-Alive 请求；未读完响应体时自动关闭连接避免串包。"""
+        cur_method = method.upper()
+        cur_url = str(url)
+        cur_body = body
+        cur_headers: dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items() if v is not None}
+        max_hops = max(0, int(follow_redirects or 0))
+
+        for hop in range(max_hops + 1):
+            pu = urllib.parse.urlsplit(cur_url)
+            scheme = (pu.scheme or "https").lower()
+            host = pu.hostname or ""
+            if not host:
+                raise ValueError(f"非法 URL: {cur_url!r}")
+            port = int(pu.port or (443 if scheme == "https" else 80))
+            proxy = self._resolve_proxy(scheme, host)
+            key = (scheme, host, port, proxy)
+            req_target = (
+                cur_url
+                if (proxy is not None and scheme == "http")
+                else ((pu.path or "/") + ("?" + pu.query if pu.query else ""))
+            )
+            send_headers = cur_headers
+            if proxy is not None and scheme == "http" and proxy[2] and not any(k.lower() == "proxy-authorization" for k in cur_headers):
+                send_headers = dict(cur_headers)
+                send_headers["Proxy-Authorization"] = proxy[2]
+
+            conn, reused = (
+                self._acquire(key, timeout) if reuse else (self._new_conn(scheme, host, port, proxy, timeout), False)
+            )
+            try:
+                try:
+                    conn.request(cur_method, req_target, body=cur_body, headers=send_headers)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
+                    if not reused:
+                        raise
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = self._new_conn(scheme, host, port, proxy, timeout)
+                    conn.request(cur_method, req_target, body=cur_body, headers=send_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                reason = str(resp.reason or "")
+                resp_headers = resp.msg
+                loc = str(resp_headers.get("Location") or "").strip() if resp_headers is not None else ""
+
+                if status in (301, 302, 303, 307, 308) and loc and max_hops > 0:
+                    # 尽量排空小体积重定向体以复用源连接
+                    try:
+                        _redir_body = resp.read(65536)
+                        drained = bool(resp.isclosed() or (resp.length is not None and resp.length == 0))
+                    except Exception:
+                        drained = False
+                    if resp.will_close or not drained:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    else:
+                        self._release(key, conn)
+                    if hop >= max_hops:
+                        raise HttpApiError(
+                            f"HTTP 重定向次数过多 ({max_hops})",
+                            status_code=status,
+                            url=str(url).split("?", 1)[0],
+                        )
+                    loc_safe = urllib.parse.quote(loc, safe=":/?#[]@!$&'()*+,;=-._~%")
+                    next_url = urllib.parse.urljoin(cur_url, loc_safe)
+                    next_pu = urllib.parse.urlsplit(next_url)
+                    next_scheme = (next_pu.scheme or "").lower()
+                    next_host = (next_pu.hostname or "").lower()
+                    next_port = int(next_pu.port or (443 if next_scheme == "https" else 80))
+                    if next_host != host.lower() or next_scheme != scheme or next_port != port:
+                        cur_headers = {
+                            k: v
+                            for k, v in cur_headers.items()
+                            if k.lower()
+                            not in (
+                                "authorization",
+                                "cookie",
+                                "proxy-authorization",
+                                "x-emby-token",
+                                "x-mediabrowser-token",
+                            )
+                        }
+                    if status == 303 or (status in (301, 302) and cur_method == "POST"):
+                        cur_method = "GET"
+                        cur_body = None
+                        cur_headers = {
+                            k: v
+                            for k, v in cur_headers.items()
+                            if k.lower() not in ("content-length", "content-type")
+                        }
+                    cur_url = next_url
+                    continue
+
+                if cur_method == "HEAD":
+                    # 显式 read() 让 http.client 完成响应关闭状态机，避免复用连接时报 ResponseNotReady
+                    resp.read()
+                    raw = b""
+                    drained = True
+                elif max_bytes is None:
+                    raw = resp.read()
+                    drained = True
+                else:
+                    lim = max(0, int(max_bytes))
+                    raw = resp.read(lim) if lim > 0 else b""
+                    drained = bool(resp.isclosed() or (resp.length is not None and resp.length == 0))
+
+                if resp.will_close or status >= 500 or not drained:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                else:
+                    self._release(key, conn)
+                return status, reason, resp_headers, raw
+            except BaseException:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+        raise HttpApiError(f"HTTP 重定向次数过多 ({max_hops})", status_code=310, url=str(url).split("?", 1)[0])
+
+
+KeepAlivePool = _KeepAlivePool
 _POOL = _KeepAlivePool(max_idle=4, idle_ttl=15.0)
+_CDN_POOL = _KeepAlivePool(max_idle=8, idle_ttl=30.0)
 atexit.register(_POOL.clear)
+atexit.register(_CDN_POOL.clear)
 if hasattr(os, "register_at_fork"):
     try:
-        os.register_at_fork(after_in_child=_POOL.clear)
+        os.register_at_fork(after_in_child=lambda: (_POOL.clear(), _CDN_POOL.clear()))
     except Exception:
         pass
 
@@ -507,7 +667,7 @@ def download_range_bytes(
     timeout: float = 30.0,
     max_bytes: int = 4 * 1024 * 1024,
 ) -> bytes:
-    """按 HTTP Range（如 '0-4095'）仅拉取极小区间字节，严格校验 206 与起始偏移，绝不下载完整大文件。"""
+    """按 HTTP Range（如 '0-4095'）经 Keep-Alive 连接池仅拉取极小区间字节，严格校验 206 与起始偏移。"""
     br = str(byte_range or "").strip()
     if br.lower().startswith("bytes="):
         br = br[6:].strip()
@@ -515,9 +675,18 @@ def download_range_bytes(
         raise ValueError(f"非法 byte_range: {byte_range!r}")
     start_s, _, end_s = br.partition("-")
     expected_start = int(start_s) if start_s.isdigit() else None
-    req_len = (int(end_s) - expected_start + 1) if (expected_start is not None and end_s.isdigit() and int(end_s) >= expected_start) else max_bytes
+    req_len = (
+        (int(end_s) - expected_start + 1)
+        if (expected_start is not None and end_s.isdigit() and int(end_s) >= expected_start)
+        else max_bytes
+    )
     read_cap = min(max_bytes, max(1, req_len))
-    req_headers: dict[str, str] = {"Range": f"bytes={br}", "Accept": "*/*", "User-Agent": DEFAULT_HEADERS["User-Agent"]}
+    req_headers: dict[str, str] = {
+        "Range": f"bytes={br}",
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+    }
     if headers:
         lower_to_key = {k.lower(): k for k in req_headers}
         for k, v in headers.items():
@@ -530,42 +699,93 @@ def download_range_bytes(
                 del req_headers[lower_to_key[kl]]
             req_headers[str(k)] = str(v)
             lower_to_key[kl] = str(k)
-    req = urllib.request.Request(str(url), headers=req_headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-            status = getattr(resp, "status", 200) or 200
-            if status != 206:
-                raise HttpApiError(
-                    f"Range 下载未返回 206 (HTTP {status})",
-                    status_code=status,
-                    url=str(url).split("?", 1)[0],
-                )
-            cr = str(resp.headers.get("Content-Range") or "")
-            if expected_start is not None and cr:
-                m_cr = re.match(r"bytes\s+(\d+)-", cr, re.I)
-                if m_cr and int(m_cr.group(1)) != expected_start:
-                    raise HttpApiError(
-                        f"Range 起始偏移不匹配: 期望 {expected_start}, 返回 {cr}",
-                        status_code=status,
-                        url=str(url).split("?", 1)[0],
-                    )
-            return resp.read(read_cap)
-    except urllib.error.HTTPError as exc:
-        try:
-            snippet = exc.read(200).decode("utf-8", errors="replace").strip()
-        except Exception:
-            snippet = ""
-        finally:
-            try:
-                exc.close()
-            except Exception:
-                pass
+    endpoint = str(url).split("?", 1)[0]
+    status, reason, resp_headers, raw = _CDN_POOL.send_bounded(
+        "GET",
+        str(url),
+        headers=req_headers,
+        timeout=float(timeout),
+        max_bytes=read_cap,
+        reuse=True,
+        follow_redirects=5,
+    )
+    if status >= 400:
+        snippet = raw[:200].decode("utf-8", errors="replace").strip()
         raise HttpApiError(
-            f"Range 下载 HTTP {exc.code}: {snippet or exc.reason}",
-            status_code=exc.code,
-            url=str(url).split("?", 1)[0],
+            f"Range 下载 HTTP {status}: {snippet or reason}",
+            status_code=status,
+            url=endpoint,
             body_snippet=snippet,
-        ) from exc
+        )
+    if status != 206:
+        raise HttpApiError(
+            f"Range 下载未返回 206 (HTTP {status})",
+            status_code=status,
+            url=endpoint,
+        )
+    cr = str(resp_headers.get("Content-Range") or "") if resp_headers is not None else ""
+    if expected_start is not None and cr:
+        m_cr = re.match(r"bytes\s+(\d+)-", cr, re.I)
+        if m_cr and int(m_cr.group(1)) != expected_start:
+            raise HttpApiError(
+                f"Range 起始偏移不匹配: 期望 {expected_start}, 返回 {cr}",
+                status_code=status,
+                url=endpoint,
+            )
+    return raw
+
+
+def download_url_bytes(
+    url: str,
+    *,
+    max_bytes: int,
+    headers: Optional[Mapping[str, str]] = None,
+    timeout: float = 20.0,
+    byte_range: Optional[str] = None,
+) -> bytes:
+    """经 CDN Keep-Alive 连接池按字节上限拉取直链内容（支持可选 Range，失败抛 HttpApiError）。"""
+    url_str = str(url or "").strip()
+    if not url_str or not url_str.startswith(("http://", "https://")):
+        return b""
+    req_headers: dict[str, str] = {
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+    }
+    if byte_range:
+        br = str(byte_range).strip()
+        if not br.lower().startswith("bytes="):
+            br = f"bytes={br}"
+        req_headers["Range"] = br
+    if headers:
+        lower_to_key = {k.lower(): k for k in req_headers}
+        for k, v in headers.items():
+            if v is None:
+                continue
+            kl = str(k).lower()
+            if kl in lower_to_key:
+                del req_headers[lower_to_key[kl]]
+            req_headers[str(k)] = str(v)
+            lower_to_key[kl] = str(k)
+    endpoint = url_str.split("?", 1)[0]
+    status, reason, _resp_headers, raw = _CDN_POOL.send_bounded(
+        "GET",
+        url_str,
+        headers=req_headers,
+        timeout=float(timeout),
+        max_bytes=max(1, int(max_bytes)),
+        reuse=True,
+        follow_redirects=5,
+    )
+    if status >= 300:
+        snippet = raw[:200].decode("utf-8", errors="replace").strip()
+        raise HttpApiError(
+            f"HTTP {status} (GET {endpoint}): {snippet or reason}",
+            status_code=status,
+            url=endpoint,
+            body_snippet=snippet,
+        )
+    return raw
 
 
 def _check_resp_ok(resp: Any, op: str) -> dict[str, Any]:
@@ -888,6 +1108,53 @@ class NativeOpenClient:
                 headers=resp.get("headers") or {},
             )
         raise FileNotFoundError(f"未找到 pickcode={pc!r} 对应的下载直链")
+
+    def fs_video_open(
+        self,
+        payload: str | Mapping[str, Any],
+        *,
+        local: int = 1,
+        user_agent: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """GET https://proapi.115.com/open/video/play（local=1 返回 c=0 原画直链，免 Cookie 仅锁 UA）。"""
+        params = {"pick_code": str(payload).strip()} if isinstance(payload, str) else dict(payload)
+        if "pick_code" not in params and "pickcode" in params:
+            params["pick_code"] = params.pop("pickcode")
+        params.setdefault("local", int(local))
+        ua = DEFAULT_HEADERS["User-Agent"] if user_agent is None else str(user_agent)
+        resp = self.request_open("/open/video/play", method="GET", params=params, headers={"User-Agent": ua})
+        resp["headers"] = {"user-agent": ua}
+        return resp
+
+    def download_url_video_open(
+        self,
+        pickcode: str,
+        *,
+        user_agent: Optional[str] = None,
+    ) -> P115URL:
+        """获取视频官方 OpenAPI 原画直链（local=1, c=0），绝不返回 m3u8 转码流。"""
+        pc = str(pickcode or "").strip()
+        resp = self.fs_video_open(pc, local=1, user_agent=user_agent)
+        _check_resp_ok(resp, "download_url_video_open")
+        info = resp.get("data")
+        if not isinstance(info, Mapping) or not info:
+            raise BatchError(f"download_url_video_open 未返回数据 (pickcode={pc!r}): {resp}")
+        url_str = str(info.get("download_url") or info.get("origin_file_url") or "").strip()
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            raise BatchError(f"download_url_video_open 未返回原画直链 (pickcode={pc!r})")
+        if urllib.parse.urlsplit(url_str).path.lower().endswith(".m3u8"):
+            raise BatchError(f"download_url_video_open 返回了转码 m3u8 而非原画直链 (pickcode={pc!r})")
+        fid_raw = str(info.get("file_id") or "")
+        return P115URL(
+            url_str,
+            id=int(fid_raw) if fid_raw.isdigit() else 0,
+            pickcode=str(info.get("pick_code") or pc),
+            name=str(info.get("file_name") or ""),
+            size=int(info.get("file_size") or 0),
+            sha1=str(info.get("file_sha1") or info.get("sha1") or ""),
+            is_dir=False,
+            headers=resp.get("headers") or {},
+        )
 
     def upload_init_open(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """POST https://proapi.115.com/open/upload/init（官方 OpenAPI 上传初始化 / 秒传）。"""
@@ -1300,6 +1567,109 @@ class NativeCookieClient:
         params = {"page": 1, "per_page": 5000, **p}
         return self._request(url, method="GET", params=params)
 
+    def download_files_app(
+        self,
+        payload: int | str | Mapping[str, Any],
+        *,
+        app: str = "os_windows",
+        version: str = "2.0",
+    ) -> dict[str, Any]:
+        """高速平铺拉文件骨架（5,000 文件/页）：os_windows 通道自带 40 位 sha1/fs/pc/pid（无文件名与 mtime）。"""
+        if isinstance(payload, str):
+            p: dict[str, Any] = {"pickcode": payload}
+        elif isinstance(payload, int):
+            p = {"pickcode": self.to_pickcode(payload)}
+        else:
+            p = dict(payload)
+        params: dict[str, Any] = {"page": 1, "per_page": 5000, **p}
+        if app in ("", "web", "desktop", "chrome"):
+            url = _build_url(OPEN_BASE_URL, f"/app/{version}/chrome/downfiles")
+            return self._request(url, method="GET", params=params)
+
+        eff_app = app if app in ("windows", "mac", "linux", "os_windows", "os_mac", "os_linux") else "os_windows"
+        base_ep = _build_url(OPEN_BASE_URL, f"/{eff_app}/{version}/ufile/downfiles")
+        params["k_ec"] = ecdh_encode_token(int(time.time())).decode("ascii")
+        req_url = _build_url(OPEN_BASE_URL, f"/{eff_app}/{version}/ufile/downfiles", params)
+        self._pace()
+        hdrs = dict(DEFAULT_HEADERS)
+        hdrs["Cookie"] = self.cookies_str
+        hdrs["Referer"] = OPEN_BASE_URL
+        status, reason, resp_hdrs, raw_body = _POOL.send(
+            "GET",
+            req_url,
+            body=None,
+            headers=hdrs,
+            timeout=self.timeout,
+            reuse=True,
+        )
+        encoding = resp_hdrs.get("Content-Encoding", "") if resp_hdrs is not None else ""
+        body_raw = _decompress_body(raw_body, encoding) if raw_body else b""
+
+        def _decode_ecdh(buf: bytes) -> bytes:
+            # 严禁仅凭首字节 0x7B/0x5B 判明文（AES 密文首字节亦有 2/256 概率撞上 '{' 或 '['）
+            if not buf:
+                return buf
+            if buf.startswith((b'{"', b'["', b"[{", b"{}", b"[]")) and buf.rstrip().endswith((b"}", b"]")):
+                return buf
+            return ecdh_aes_decrypt(buf)
+
+        if 200 <= status < 300:
+            if not body_raw:
+                raise BatchError(f"download_files_app 响应为空 ({base_ep})")
+            dec = _decode_ecdh(body_raw)
+            return _parse_json_bytes(dec, status_code=status, url=base_ep)
+
+        if status not in (405, 429) and 400 <= status < 500 and body_raw:
+            try:
+                dec_err = _decode_ecdh(body_raw)
+                parsed = _parse_json_bytes(dec_err, status_code=status, url=base_ep)
+                if isinstance(parsed, dict) and parsed:
+                    if status == 401:
+                        parsed["state"] = False
+                    else:
+                        parsed.setdefault("state", False)
+                    if all(parsed.get(k) in (None, "", 0, "0") for k in ("code", "errno", "errNo", "statuscode")):
+                        parsed["code"] = status
+                    parsed["_http_status"] = status
+                    return parsed
+            except Exception:
+                pass
+        snippet = body_raw[:200].decode("utf-8", errors="replace").strip().replace("\n", " ")
+        is_non_json = bool(snippet and not snippet.lstrip().startswith(("{", "[")))
+        raise HttpApiError(
+            f"HTTP {status} (GET {base_ep}): {snippet or reason}",
+            status_code=status,
+            url=base_ep,
+            body_snippet=snippet,
+            non_json=is_non_json,
+        )
+
+    def fs_file_skim(
+        self,
+        file_ids: int | str | Sequence[int | str],
+        *,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """POST https://webapi.115.com/files/file：按 file_id 批量查文件名/pick_code/sha1/size（单批 500~1,000）。"""
+        if isinstance(file_ids, (int, str)):
+            fid_s = str(file_ids).strip()
+        else:
+            fid_s = ",".join(str(x).strip() for x in file_ids if str(x).strip())
+        if not fid_s:
+            return {"state": True, "data": []}
+        resp = self._request(
+            _build_url(WEB_BASE_URL, "/files/file"),
+            method="POST",
+            data={"file_id": fid_s},
+            timeout=timeout if timeout is not None else BATCH_HTTP_TIMEOUT,
+        )
+        data = resp.get("data")
+        if isinstance(data, list):
+            for info in data:
+                if isinstance(info, dict) and isinstance(info.get("file_name"), str):
+                    info["file_name"] = html.unescape(info["file_name"])
+        return resp
+
     def fs_makedirs_app(
         self,
         payload: str | Mapping[str, Any],
@@ -1664,6 +2034,120 @@ class NativeCookieClient:
         resp["headers"] = out_headers
         return resp
 
+    def download_url_web_local(
+        self,
+        pickcode: int | str,
+        *,
+        user_agent: Optional[str] = None,
+    ) -> P115URL:
+        """GET https://webapi.115.com/files/download?local=1（<=200MB 免 Cookie 小文件直链）。"""
+        pc = self.to_pickcode(pickcode)
+        resp = self.download_url_web({"pickcode": pc, "local": 1}, user_agent=user_agent, method="GET")
+        _check_resp_ok(resp, "download_url_web_local")
+        data = resp.get("data") if isinstance(resp.get("data"), Mapping) else resp
+        url_str = str(resp.get("file_url") or (data.get("file_url") if isinstance(data, Mapping) else "") or "").strip()
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            raise BatchError(f"download_url_web_local 未返回有效直链 (pickcode={pc!r})")
+        fid_raw = str((data.get("file_id") if isinstance(data, Mapping) else "") or resp.get("file_id") or "")
+        return P115URL(
+            url_str,
+            id=int(fid_raw) if fid_raw.isdigit() else 0,
+            pickcode=pc,
+            name=str((data.get("file_name") if isinstance(data, Mapping) else "") or resp.get("file_name") or ""),
+            size=int((data.get("file_size") if isinstance(data, Mapping) else 0) or resp.get("file_size") or 0),
+            is_dir=False,
+            headers=resp.get("headers") or {},
+        )
+
+    def fs_video_app(
+        self,
+        payload: int | str | Mapping[str, Any],
+        *,
+        local: int = 1,
+        user_agent: Optional[str] = None,
+        app: str = "android",
+    ) -> dict[str, Any]:
+        """POST https://proapi.115.com/{app}/2.0/video/play（Cookie 通道 local=1 原画 c=0 直链）。"""
+        if isinstance(payload, str):
+            body: dict[str, Any] = {"pickcode": payload}
+        elif isinstance(payload, int):
+            body = {"pickcode": self.to_pickcode(payload)}
+        else:
+            body = dict(payload)
+            if "pickcode" not in body and "pick_code" in body:
+                body["pickcode"] = body["pick_code"]
+        body.setdefault("user_id", self.user_id)
+        body.setdefault("local", int(local))
+        ua = DEFAULT_HEADERS["User-Agent"] if user_agent is None else str(user_agent)
+        enc = rsa_encrypt(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        eff_app = _normalize_app_path(app)
+        resp = self._request(
+            _build_url(OPEN_BASE_URL, f"/{eff_app}/2.0/video/play"),
+            method="POST",
+            data={"data": enc},
+            headers={"User-Agent": ua},
+        )
+        if resp.get("state") and isinstance(resp.get("data"), str) and resp["data"]:
+            resp["data"] = json.loads(rsa_decrypt(resp["data"]).decode("utf-8"))
+        resp["headers"] = {"user-agent": ua}
+        return resp
+
+    def download_url_video(
+        self,
+        pickcode: int | str,
+        *,
+        user_agent: Optional[str] = None,
+        app: str = "android",
+    ) -> P115URL:
+        """Cookie 端获取视频原画直链（local=1, c=0），绝不返回 m3u8 转码流。"""
+        pc = self.to_pickcode(pickcode)
+        resp = self.fs_video_app(pc, local=1, user_agent=user_agent, app=app)
+        _check_resp_ok(resp, "download_url_video")
+        info = resp.get("data")
+        if not isinstance(info, Mapping) or not info:
+            raise BatchError(f"download_url_video 未返回数据 (pickcode={pc!r}): {resp}")
+        url_str = str(info.get("download_url") or info.get("origin_file_url") or "").strip()
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            raise BatchError(f"download_url_video 未返回原画直链 (pickcode={pc!r})")
+        if urllib.parse.urlsplit(url_str).path.lower().endswith(".m3u8"):
+            raise BatchError(f"download_url_video 返回了转码 m3u8 而非原画直链 (pickcode={pc!r})")
+        fid_raw = str(info.get("file_id") or "")
+        return P115URL(
+            url_str,
+            id=int(fid_raw) if fid_raw.isdigit() else 0,
+            pickcode=str(info.get("pick_code") or pc),
+            name=str(info.get("file_name") or ""),
+            size=int(info.get("file_size") or 0),
+            sha1=str(info.get("file_sha1") or info.get("sha1") or ""),
+            is_dir=False,
+            headers=resp.get("headers") or {},
+        )
+
+    def fs_music(self, payload: int | str | Mapping[str, Any]) -> dict[str, Any]:
+        """GET https://webapi.115.com/files/music（platform=weixin 原音直链，c=4 且不锁 UA/Cookie）。"""
+        if isinstance(payload, str):
+            params: dict[str, Any] = {"pickcode": payload}
+        elif isinstance(payload, int):
+            params = {"pickcode": self.to_pickcode(payload)}
+        else:
+            params = dict(payload)
+            if "pickcode" not in params and "pick_code" in params:
+                params["pickcode"] = params["pick_code"]
+        params.setdefault("platform", "weixin")
+        params.setdefault("play_origin", 1)
+        return self._request(_build_url(WEB_BASE_URL, "/files/music"), method="GET", params=params)
+
+    def download_url_music(self, pickcode: int | str) -> P115URL:
+        """Cookie 端获取音频原音直链（不锁 UA / Cookie）。"""
+        pc = self.to_pickcode(pickcode)
+        resp = self.fs_music(pc)
+        _check_resp_ok(resp, "download_url_music")
+        url_str = str(resp.get("audio_url") or resp.get("url") or "").strip()
+        if not url_str or not url_str.startswith(("http://", "https://")):
+            raise BatchError(f"download_url_music 未返回音频直链 (pickcode={pc!r})")
+        name = urllib.parse.unquote(urllib.parse.urlsplit(url_str).path.rsplit("/", 1)[-1])
+        return P115URL(url_str, pickcode=pc, name=name, is_dir=False, headers={})
+
     def download_url(
         self,
         pickcode: int | str,
@@ -2021,7 +2505,9 @@ __all__ = [
     "DEFAULT_HTTP_TIMEOUT",
     "BATCH_HTTP_TIMEOUT",
     "DEFAULT_HEADERS",
+    "KeepAlivePool",
     "download_range_bytes",
+    "download_url_bytes",
     "fetch_qrcode_image",
     "P115URL",
     "NativeOpenClient",

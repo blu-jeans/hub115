@@ -10,6 +10,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from typing import Any, Optional
 
 from ..core.db import transaction
@@ -112,6 +113,8 @@ def parse_job_row(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
     d["n_deferred"] = int(d.get("n_deferred") or 0)
     d["bytes_uploaded"] = int(d.get("bytes_uploaded") or 0)
     d["wait_reason"] = str(d.get("wait_reason") or "")
+    raw_st = opts.get("_stage_timings") if isinstance(opts, dict) else None
+    d["stage_timings"] = [x for x in raw_st if isinstance(x, dict)] if isinstance(raw_st, list) else []
     d["progress_pct"] = round(min(100.0, (n_done / n_total) * 100.0), 1) if n_total > 0 else (
         100.0 if d.get("state") == "done" else 0.0
     )
@@ -261,6 +264,51 @@ def rapid_job_set_control(conn: sqlite3.Connection, job_id: int, action: str) ->
         updated = conn.execute("SELECT * FROM rapid_jobs WHERE id = ?", (jid,)).fetchone()
         assert updated is not None
         return parse_job_row(updated)
+
+
+def rapid_item_dismiss(conn: sqlite3.Connection, item_id: int) -> dict[str, Any]:
+    """将单条待上传/配额延后明细移出待传队列（运行中任务禁止单项移除；末项移除仅清零冷却交由引擎正常收尾）。"""
+    iid = int(item_id)
+    now = int(time.time())
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT i.id, i.job_id, i.state, i.reason, j.state AS job_state "
+            "FROM rapid_job_items i JOIN rapid_jobs j ON j.id = i.job_id WHERE i.id = ?",
+            (iid,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"未找到任务明细 #{iid}")
+        st = str(row["state"] or "")
+        jst = str(row["job_state"] or "")
+        jid = int(row["job_id"])
+        if jst in ("scanning", "running", "waiting_sync"):
+            raise RuntimeError("任务正在运行中，请先暂停或终止任务后再移除单个文件")
+        if st not in ("pending", "uploading", "need_upload", "quota_deferred"):
+            return {"ok": True, "item_id": iid, "job_id": jid, "already_settled": True, "job_woken": False}
+        old_r = str(row["reason"] or "").strip()
+        new_r = f"已手动移出待传队列；{old_r}" if old_r else "已手动移出待传队列"
+        conn.execute(
+            "UPDATE rapid_job_items SET state = 'skipped', defer_until = 0, reason = ?, updated_at = ? WHERE id = ?",
+            (new_r[:300], now, iid),
+        )
+        rapid_job_recount(conn, jid, in_tx=True)
+        job_woken = False
+        if jst == "queued":
+            rem = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM rapid_job_items "
+                    "WHERE job_id = ? AND state IN ('pending','uploading','need_upload','quota_deferred')",
+                    (jid,),
+                ).fetchone()[0]
+            )
+            if rem == 0:
+                # 不直接越过引擎置 done，改为清零冷却并由引擎正常执行收尾（移动清理/汇总/安全护栏）
+                conn.execute(
+                    "UPDATE rapid_jobs SET wait_reason = '', cooldown_until = 0 WHERE id = ? AND state = 'queued'",
+                    (jid,),
+                )
+                job_woken = True
+        return {"ok": True, "item_id": iid, "job_id": jid, "already_settled": False, "job_woken": job_woken}
 
 
 def rapid_job_recount(conn: sqlite3.Connection, job_id: int, *, in_tx: bool = False) -> dict[str, int]:
@@ -435,23 +483,109 @@ def rapid_job_items_page(
     }
 
 
-def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[dict[str, Any]]) -> None:
-    """一次聚合查询为任务列表精准拆分 n_uploading / n_need_upload / n_quota_deferred / n_uncertain。"""
+def rapid_job_enrich_upload_breakdown(
+    conn: sqlite3.Connection,
+    jobs: Sequence[dict[str, Any]],
+    *,
+    master_display_name: str = "",
+) -> None:
+    """一次聚合查询为任务列表精准拆分各状态计数，并补齐实时备份计划名与存储显示名称。"""
     ids = [int(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")]
     if not ids:
         return
+    rule_ids: set[int] = set()
+    p115_ids: set[int] = set()
+    gd_ids: set[int] = set()
+    mount_ids: set[int] = set()
     for j in jobs:
         if isinstance(j, dict):
+            j.setdefault("n_waiting", int(j.get("n_pending") or 0))
             j.setdefault("n_uploading", 0)
             j.setdefault("n_need_upload", 0)
             j.setdefault("n_quota_deferred", 0)
             j.setdefault("n_upload_queue", 0)
             j.setdefault("n_uncertain", 0)
+            j.setdefault("rule_name", "")
+            if j.get("rule_id"):
+                try:
+                    rid = int(j["rule_id"])
+                    if rid > 0:
+                        rule_ids.add(rid)
+                except (TypeError, ValueError):
+                    pass
+            for epk in ("src_endpoint", "dst_endpoint"):
+                ep = j.get(epk)
+                if not isinstance(ep, dict):
+                    continue
+                ek = str(ep.get("kind") or "").lower()
+                if ek == "115" and int(ep.get("account_id") or 0) > 0:
+                    p115_ids.add(int(ep["account_id"]))
+                elif ek == "gdrive" and int(ep.get("drive_id") or 0) > 0:
+                    gd_ids.add(int(ep["drive_id"]))
+                elif ek in ("local", "smb", "sftp") and int(ep.get("mount_id") or 0) > 0:
+                    mount_ids.add(int(ep["mount_id"]))
+    if rule_ids:
+        try:
+            rph = ",".join("?" for _ in rule_ids)
+            rrows = conn.execute(
+                f"SELECT id, name FROM backup_rules WHERE id IN ({rph})",
+                list(rule_ids),
+            ).fetchall()
+            rmap = {int(r["id"]): str(r["name"] or "").strip() for r in rrows}
+            for j in jobs:
+                if isinstance(j, dict) and j.get("rule_id"):
+                    try:
+                        j["rule_name"] = rmap.get(int(j["rule_id"]), "")
+                    except (TypeError, ValueError):
+                        pass
+        except sqlite3.OperationalError:
+            pass
+    p115_names: dict[int, str] = {}
+    gd_names: dict[int, str] = {}
+    mount_names: dict[int, str] = {}
+    for tbl, id_set, target_map in (
+        ("p115_accounts", p115_ids, p115_names),
+        ("cloud_drives", gd_ids, gd_names),
+        ("storage_mounts", mount_ids, mount_names),
+    ):
+        if not id_set:
+            continue
+        try:
+            ph_n = ",".join("?" for _ in id_set)
+            for nr in conn.execute(f"SELECT id, name FROM {tbl} WHERE id IN ({ph_n})", list(id_set)).fetchall():
+                nm_v = str(nr["name"] or "").strip()
+                if nm_v:
+                    target_map[int(nr["id"])] = nm_v
+        except sqlite3.OperationalError:
+            pass
+    eff_master = str(master_display_name or "").strip()
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        for epk in ("src_endpoint", "dst_endpoint"):
+            ep = j.get(epk)
+            if not isinstance(ep, dict):
+                continue
+            ek = str(ep.get("kind") or "").lower()
+            if ek == "115":
+                aid = int(ep.get("account_id") or 0)
+                if aid > 0 and aid in p115_names:
+                    ep["display_name"] = p115_names[aid]
+                elif aid == 0 and eff_master:
+                    ep["display_name"] = eff_master
+            elif ek == "gdrive":
+                did = int(ep.get("drive_id") or 0)
+                if did > 0 and did in gd_names:
+                    ep["display_name"] = gd_names[did]
+            elif ek in ("local", "smb", "sftp"):
+                mid = int(ep.get("mount_id") or 0)
+                if mid > 0 and mid in mount_names:
+                    ep["display_name"] = mount_names[mid]
     try:
         ph = ",".join("?" for _ in ids)
         rows = conn.execute(
             f"SELECT job_id, state, COUNT(*) AS cnt FROM rapid_job_items "
-            f"WHERE job_id IN ({ph}) AND state IN ('uploading','need_upload','quota_deferred','uncertain') "
+            f"WHERE job_id IN ({ph}) AND state IN ('pending','uploading','need_upload','quota_deferred','uncertain') "
             f"GROUP BY job_id, state",
             ids,
         ).fetchall()
@@ -466,10 +600,12 @@ def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[d
         if not isinstance(j, dict) or not j.get("id"):
             continue
         m = by_j.get(int(j["id"]), {})
+        n_wait = int(m.get("pending", 0))
         n_up = int(m.get("uploading", 0))
         n_need = int(m.get("need_upload", 0))
         n_qdef = int(m.get("quota_deferred", 0))
         n_unc = int(m.get("uncertain", 0))
+        j["n_waiting"] = n_wait
         j["n_uploading"] = n_up
         j["n_need_upload"] = n_need
         j["n_quota_deferred"] = n_qdef
@@ -642,20 +778,26 @@ def tasks_center_counts(
     uploading = need_upload = quota_deferred = done_rapid = done_uploaded = failed = 0
     try:
         rows = conn.execute(
-            "SELECT state, COALESCE(via,'') AS via, COUNT(*) AS c FROM rapid_job_items "
-            "WHERE state IN ('uploading','need_upload','quota_deferred','ok','failed','too_large','uncertain') "
-            "GROUP BY state, COALESCE(via,'')"
+            "SELECT i.state, COALESCE(i.via,'') AS via, j.state AS job_state, COUNT(*) AS c "
+            "FROM rapid_job_items i JOIN rapid_jobs j ON j.id = i.job_id "
+            "WHERE i.state IN ('uploading','need_upload','quota_deferred','ok','failed','too_large','uncertain') "
+            "GROUP BY i.state, COALESCE(i.via,''), j.state"
         ).fetchall()
         for r in rows:
             st = str(r["state"] or "")
             via = str(r["via"] or "")
+            jst = str(r["job_state"] or "")
             c = int(r["c"] or 0)
-            if st == "uploading":
-                uploading += c
-            elif st == "need_upload":
-                need_upload += c
-            elif st == "quota_deferred":
-                quota_deferred += c
+            if st in ("uploading", "need_upload", "quota_deferred"):
+                # 已终止/已完成/已失败的终态任务不再计入活跃「待上传 / 配额延后」队列
+                if jst in TERMINAL_JOB_STATES:
+                    continue
+                if st == "uploading":
+                    uploading += c
+                elif st == "need_upload":
+                    need_upload += c
+                else:
+                    quota_deferred += c
             elif st == "ok":
                 if via == "upload":
                     done_uploaded += c
@@ -724,6 +866,10 @@ def tasks_items_page(
         where.append("i.state IN ('uploading','need_upload','quota_deferred')")
     elif tab_n == "history":
         where.append("i.state IN ('ok','failed','too_large','uncertain','miss','conflict')")
+
+    if tab_n == "queue":
+        # 终态任务（cancelled/done/failed）不再展示在「待上传 / 配额延后」页签
+        where.append("j.state NOT IN ('done','cancelled','failed')")
 
     kw = str(q or "").strip()
     if kw:
@@ -817,6 +963,7 @@ __all__ = [
     "rapid_job_next_queued",
     "rapid_job_recover_crashed",
     "rapid_job_set_control",
+    "rapid_item_dismiss",
     "rapid_job_recount",
     "rapid_job_retry_items",
     "rapid_job_delete",

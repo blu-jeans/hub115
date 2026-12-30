@@ -1661,9 +1661,11 @@ class DriveService(RecycleMixin):
         with self._ro_conn() as conn:
             scopes = self._load_scopes(conn, cfg)
         mi = master_info or {}
+        disp_name = cfg.account.display_name if self._provider == "115" else self._account_label
         return {
             "provider": self._provider,
-            "provider_label": self._account_label,
+            "provider_label": disp_name,
+            "display_name": disp_name,
             "configured": bool(mi.get("configured", True)),
             "uid_masked": str(mi.get("uid_masked") or ""),
             "profile": {
@@ -1674,6 +1676,11 @@ class DriveService(RecycleMixin):
                 "vip_active": bool(mi.get("vip_active")),
                 "open_ready": bool(mi.get("open_ready")),
                 "app": str(mi.get("app") or ""),
+                "rate": float(cfg.account.rate),
+                "auth_disabled": bool(mi.get("auth_disabled")),
+                "auth_configured": bool(mi.get("auth_configured")),
+                "auth_app": str(mi.get("auth_app") or ""),
+                "auth_uid_masked": str(mi.get("auth_uid_masked") or ""),
             },
             "root": {"cid": "0", "name": "全部文件"},
             "mappings": [

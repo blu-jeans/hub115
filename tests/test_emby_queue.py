@@ -27,16 +27,14 @@ class EmbyQueueTests(unittest.TestCase):
         self.other = connect(self.db_path)
         self.addCleanup(self.other.close)
         self.queue = EmbyQueue(EmbyCfg(enabled=True, batch_size=1))
-        http = patch("hub115.sync.emby.urllib.request.urlopen")
+        http = patch("hub115.sync.emby._EMBY_SYNC_POOL.send_bounded")
         self.http = http.start()
         self.addCleanup(http.stop)
         self.http.return_value = self.response()
 
     @staticmethod
     def response():
-        response = MagicMock()
-        response.__enter__.return_value.status = 204
-        return response
+        return (204, "No Content", {}, b"")
 
     def enqueue(self, path, kind="Created", *, mapping_id=1, conn=None):
         local_parent = self.root / Path(path).parent.name
@@ -44,7 +42,7 @@ class EmbyQueueTests(unittest.TestCase):
         emby_enqueue(conn or self.conn, [(path, mapping_id, kind, True, str(local_parent))])
 
     def updates(self):
-        return [update for call in self.http.call_args_list for update in json.loads(call.args[0].data)["Updates"]]
+        return [update for call in self.http.call_args_list for update in json.loads(call.kwargs["body"])["Updates"]]
 
     def test_success_preserves_change_enqueued_in_flight_in_same_second(self):
         path = "/emby/show/a.strm"
@@ -151,7 +149,7 @@ from unittest.mock import patch
 from hub115.core.config import EmbyCfg
 from hub115.core.db import connect
 from hub115.sync.emby import EmbyQueue
-with patch('hub115.sync.emby.urllib.request.urlopen', side_effect=lambda *a, **k: os._exit(17)):
+with patch('hub115.sync.emby._EMBY_SYNC_POOL.send_bounded', side_effect=lambda *a, **k: os._exit(17)):
     EmbyQueue(EmbyCfg(enabled=True)).flush(connect(Path(sys.argv[1])), force=True)
 """
         child = subprocess.run([sys.executable, "-B", "-c", script, str(self.db_path)], timeout=10)

@@ -172,7 +172,7 @@ LOCAL_ONLY_TIDY_METADB_KEYS = frozenset({"mode", "external_path", "managed_file"
 REDACT_CONFIG_WHITELIST: dict[str, Any] = {
     "base_url": "url",
     "account": ("rate", "lock_wait_seconds", "open_app_id", "cookie_only"),
-    "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
+    "filters": ("video_exts", "audio_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
     "subtitles": ("enabled", "exts", "match", "max_size_mb", "max_downloads_per_run"),
     "metadata": (
         "enabled", "exts", "max_size_mb", "max_downloads_per_run",

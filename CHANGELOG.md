@@ -4,6 +4,50 @@
 
 ---
 
+## [v0.12.14] - 2026-12-30
+
+### 核心亮点：全链路 4 大性能突破（超大目录与 115→115 镜像同步提速 3 倍+、音视频原生播放直链防拖动 403、外挂字幕/小文件两级强校验自动救活、全链路 Keep-Alive 长连接复用）、原生音乐/音频 STRM 完整支持、多 115 账号体验 100% 统一与任务中心精细化升级
+
+### 性能提升重点改造 (Performance Overhaul)
+
+- **1. 超大目录高速索引与 115 → 115 镜像同步提速 3 倍+（`api115/{cipher,transport,client,tree}.py`、`hub115/backup/transfer_engine.py`、`hub115/rapid/engine.py`、`hub115/playback/accounts.py`）**：
+  - **突破深分页衰减瓶颈**：新增高吞吐平铺文件索引与单批万级实时文件名回填通道，大幅压缩单次全量列举的 API 请求次数与等待耗时；内置严格零漏文件门禁（数量核对 + 缺失补拉 + 异常自动无缝回退常规分页，高速结果绝不污染网盘浏览缓存）。
+  - **全场景接入加速**：
+    - **115 → 115 镜像同步**（目标/源端 ≥ 5,000 文件自动启用；移动模式、静置保护或非 115 端点自动保持常规列举）：实测 **近 6 万文件目标目录列举耗时从 ~120s 降至 ~39s（提速 3 倍+），整任务 48s 完成**；
+    - **超大规模目录树同步（> 80,000 文件）**：自动切换高速拉树并无损继承历史缓存 `mtime`，避免偏移超过十万级后的深分页响应衰减；
+    - **跨云秒传预对比（5,000–200,000 文件）与播放小号池缓存目录扫描**：同等享受高倍效目录索引提速。
+  - 同步加固多块压缩载荷解码与边界识别，彻底消除大页数据截断与块头字节碰撞隐患。
+- **2. 音视频原生播放直链优先通道，大幅降低拖动卡顿与 403 风险（`api115/{transport,client}.py`、`hub115/playback/router.py`、`hub115/gateway/server.py`）**：
+  - 视频与音频播放取链优先走专用原生播放直链通道，返回无损原文件直链并提升随机拖动与多端并发拉流稳定性；对 `.iso` 等非流式格式直接走常规通道，业务不支持时自动记入 10 分钟单文件负缓存并无缝回退常规下载直链（风控/鉴权/预算致命异常严格透传不吞错）。
+- **3. 外挂字幕与小文件两级智能自动救活（`api115/{transport,client}.py`、`hub115/sync/subtitles.py`）**：
+  - 当常规取链因偶发受限或异常失败时，自动按序触发两级小文件兜底拉取通道（单次请求零重复回退、缺失错误码即时短路），全程执行严格字节长度与 40 位 SHA-1 完整性强校验，确保受损或异常页面绝不落盘覆盖本地字幕。
+- **4. 全链路 HTTP Keep-Alive 长连接池复用（`api115/transport.py`、`hub115/proxy/emby.py`、`hub115/sync/emby.py`）**：
+  - 为 CDN 小文件/Range 拉取、Emby 反代播放查询与 Emby 增量刷库通知统一引入线程安全长连接池 `KeepAlivePool`，显著减少频繁 TLS/TCP 握手开销；内置严格重定向次数限制、空格百分号编码、跨主机/跨端口自动剥离敏感认证头（`Cookie`/`Authorization`/`Proxy-Authorization`/`X-Emby-Token`）、截断响应自动断连防串包与进程退出优雅清理。
+
+### 新增功能 (Added)
+
+- **原生音乐 / 音频 STRM 与 `.lrc` 歌词完整支持（`hub115/core/config.py`、`hub115/web/config_store.py`、`hub115/configpack/schema.py`、`hub115/sync/{remote,life,lifeapply}.py`、`hub115/drive/embydelete.py`、`hub115/proxy/emby.py`、`hub115/web/static/index.html`）**：
+  - 新增独立「音频扩展名」配置项（默认内置 `.aac / .alac / .ape / .dsf / .dff / .flac / .m4a / .mp3 / .ogg / .opus / .wav / .wma`），支持在「系统设置 → 同步设置」自由增删，并完整接入配置迁移导入导出；
+  - 音频文件自动豁免「最小视频体积过滤」，复用现有 SQLite 结构（零 Schema 变更，保持 `v10`），同步支持 `.lrc` 歌词按同目录字幕机制自动拉取、生活事件实时增量、Emby 删除联动与 Emby 反代 `/Audio/{id}/stream.{ext}` 302 直链播放（内置常见音频 MIME 类型映射）。
+  - > **升级提示**：音频 STRM 与 `.lrc` 歌词默认启用；老用户升级后，若现有映射目录内混放有音乐文件，下一次同步会自动为其生成音频 STRM（如不需要，在「系统设置 → 同步设置」清空音频扩展名保存即可关闭）。
+- **多 115 账号管理体验 100% 统一与侧边栏极简重构（`hub115/core/config.py`、`hub115/clouds/p115/registry.py`、`hub115/web/{config_store,server}.py`、`hub115/configpack/applier.py`、`hub115/web/static/{index.html,app.css,app.js,drive.js}`）**：
+  - 主账号与附加 115 账号全面统一：均支持自定义显示名称、独立双 Cookie 续登母端配置（带严格字段校验、同设备端防互踢校验、联网验活、换 UID 自动清理旧母端及自动续登后保留最新磁盘 Cookie 防密库旧值覆写）、可视化 API 速率调节与安全解绑/移除（活跃任务自动拦阻返回 `409`、同步清理资料缓存与通知反代重置）；
+  - 云盘左侧栏去重收拢：移除底部重复的账号大卡片改为轻量不可点击分组标题，所有网盘/挂载统一遵循「点行切盘、点右侧齿轮 `⚙` 管理」，顶部 115 行统一透明圆形图标、紧凑金色 `VIP` 徽标与纯净副标题，并修复 `Ctrl+F5` 刷新时主账号短暂误显红点「未登录」与点击刷新关闭浮窗的问题。
+- **任务中心精细化视图与分阶段耗时追踪（`hub115/rapid/dao.py`、`hub115/backup/transfer_engine.py`、`hub115/web/static/{tasks.js,rapid.js,app.css}`）**：
+  - 任务卡片全面升级为展示备份计划名称 + 直观 `源 [图标] 显示名 路径 → 目标 [图标] 显示名 路径` 路由条；新增**分阶段执行耗时条**（源端扫描 / 目标列目录 / 预对比复用 / 秒传传输 / 镜像清理，异常中断自动收口并记录真实耗时）；
+  - 明细统计与筛选新增「待处理 / 正在上传 / 已跳过」进度视角与剩余文件数提示，恢复实时文件名进度条。
+
+### 修复与加固 (Fixed)
+
+- **修复 115 覆盖上传临时文件改名扩展名被锁定导致重复处理的问题（`hub115/backup/transfer_engine.py`、`hub115/rapid/engine.py`、`hub115/sync/{remote,life}.py`）**：
+  - 替换上传临时名改为保留原扩展名（`<stem>.hub115tmp_<id><ext>`），并禁止 115 跨扩展名改名复用（防止服务端静默忽略扩展名修改）；全量扫描与生活事件同步自动忽略 `.hub115tmp_<id>` 临时文件，杜绝异常中断残留生成多余 STRM。
+- **任务中心僵尸队列治理、单项移除安全与 XSS 修复（`hub115/rapid/dao.py`、`hub115/web/server.py`、`hub115/web/static/tasks.js`）**：
+  - 已终态任务（完成/取消/失败）不再计入待传队列计数与列表；单项移出待传队列禁止操作运行中任务（前端同步隐藏按钮），将镜像清理保护标记前置拼接防止被超长日志截断失效，并修复移除确认框文件名未转义的 XSS 隐患。
+
+> **测试覆盖**：新增 `tests/test_perf_direct_and_fast_tree.py`、`tests/test_mirror_fast_listing.py`、`tests/test_audio_strm_support.py`、`tests/test_tasks_queue_cleanup.py` 与 `tests/test_p115_extra_auth_relogin.py` 全离线回归测试套件，零 SQLite Schema 版本变更（保持 `v10` 向后兼容）。
+
+---
+
 ## [v0.12.13] - 2026-12-29
 
 ### 核心亮点：合入 4 项社区底层可靠性与数据安全修复 PR（#53–#56）、优化小文件下载与多级建目录请求效率、全面焕新 README 与 GitHub Pages 实拍展示官网

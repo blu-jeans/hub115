@@ -18,9 +18,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
-from .errors import BatchError, BatchFatalError
+from .errors import BatchError, BatchFatalError, BudgetExceededError, CallAbortedError
+
+FAST_FILES_THRESHOLD = 80_000
 
 _NOT_FOUND_ERRNOS: frozenset[str] = frozenset({"20018", "50003", "50028", "50038"})
 
@@ -222,6 +224,95 @@ class P115TreeLoader:
             for cid, (pid, nm, cpath) in dir_map.items()
         ]
 
+    def _try_load_files_fast(
+        self,
+        scan_s: str,
+        *,
+        known_mtime_by_fid: Optional[Mapping[str, tuple[int, str, int]]] = None,
+    ) -> Optional[tuple[list[dict[str, Any]], list[tuple[str, str]], int]]:
+        """超大规模目录（>80,000 文件且无类型筛选）走 5,000/页极速列文件 + 10,000/批补实时文件名，彻底规避深分页衰减。"""
+        if scan_s == "0":
+            return None
+        cc = getattr(self.api, "cookie_client", None)
+        if cc is None or not getattr(cc, "cookies_str", ""):
+            return None
+        info_fn = getattr(self.api, "get_item_info", None)
+        fast_fn = getattr(self.api, "list_files_fast", None)
+        skim_fn = getattr(self.api, "skim_file_names", None)
+        if not (callable(info_fn) and callable(fast_fn) and callable(skim_fn)):
+            return None
+        try:
+            info = info_fn(scan_s)
+        except (BudgetExceededError, BatchFatalError, CallAbortedError):
+            raise
+        except Exception:
+            return None
+        if not isinstance(info, Mapping):
+            return None
+        fcnt = int(info.get("file_count") or 0)
+        if fcnt <= FAST_FILES_THRESHOLD:
+            return None
+
+        self._log(
+            f"[p115-tree] 目录文件规模较大 ({fcnt:,})，启用高速平铺索引 + 批量补名通道以规避深分页衰减..."
+        )
+        try:
+            fast_raw, rep_cnt = fast_fn(scan_s, include_sha1=True)
+            expected_min = max(fcnt, int(rep_cnt or 0))
+            if not fast_raw or len(fast_raw) < expected_min:
+                self._log(
+                    f"[p115-tree] 高速通道文件数不完整 ({len(fast_raw)} / 期望至少 {expected_min})，回退常规平铺列举"
+                )
+                return None
+            skim_map = skim_fn([f["id"] for f in fast_raw])
+            missing = 0
+            files_out: list[dict[str, Any]] = []
+            for f in fast_raw:
+                fid = f["id"]
+                sk = skim_map.get(fid)
+                if sk is None or not sk.get("name"):
+                    missing += 1
+                    continue
+                sz = int(f["size"] or sk.get("size") or 0)
+                sha = str(f.get("sha1") or sk.get("sha1") or "").strip().upper()
+                mt = 0
+                if known_mtime_by_fid is not None:
+                    prev_m = known_mtime_by_fid.get(fid)
+                    if prev_m is not None and prev_m[0] == sz and (not sha or prev_m[1] == sha):
+                        mt = int(prev_m[2] or 0)
+                files_out.append({
+                    "id": fid,
+                    "parent_id": f["parent_id"],
+                    "name": sk["name"],
+                    "size": sz,
+                    "sha1": sha,
+                    "pickcode": str(f.get("pickcode") or sk.get("pickcode") or ""),
+                    "mtime": mt,
+                    "is_dir": False,
+                })
+            # 严格零缺失：任一文件未能补到实时文件名即回退常规平铺列举，防止残缺快照影响同步/整理
+            if missing > 0:
+                self._log(
+                    f"[p115-tree] 批量补名存在缺失 ({missing}/{len(fast_raw)})，回退常规平铺列举"
+                )
+                return None
+            anc: list[tuple[str, str]] = []
+            for nd in (info.get("paths") or []):
+                if isinstance(nd, Mapping):
+                    ncid = str(nd.get("cid") or nd.get("file_id") or "").strip()
+                    nname = str(nd.get("name") or nd.get("file_name") or "").strip()
+                    if ncid and ncid != "0":
+                        anc.append((ncid, nname))
+            self_nm = str(info.get("name") or "").strip()
+            if self_nm and (not anc or anc[-1][0] != scan_s):
+                anc.append((scan_s, self_nm))
+            return files_out, anc, max(expected_min, len(files_out))
+        except (BudgetExceededError, BatchFatalError, CallAbortedError):
+            raise
+        except Exception as exc:
+            self._log(f"[p115-tree] 高速平铺通道异常（自动回退常规列举）: {exc}")
+            return None
+
     def load_snapshot(
         self,
         *,
@@ -229,18 +320,27 @@ class P115TreeLoader:
         out_cid: Optional[str] = None,
         load_out_index: bool = True,
         type_filter: int = 0,
+        known_mtime_by_fid: Optional[Mapping[str, tuple[int, str, int]]] = None,
     ) -> P115TreeSnapshot:
         t0 = time.time()
         scan_s = str(scan_cid or "0").strip()
         out_s = str(out_cid or scan_s).strip()
 
-        # 1. 平铺拉扫描目录全部文件（同时从首页 resp["path"] 免费拿扫描根完整路径）
-        files_raw, scan_anc, reported_cnt = self.api.list_files_flat(scan_s, type_filter=type_filter)
+        # 1. 平铺拉扫描目录全部文件（>80,000 文件且无类型筛选时优先走高速通道防深分页慢查询，其余走常规 OpenAPI）
+        fast_hit = (
+            self._try_load_files_fast(scan_s, known_mtime_by_fid=known_mtime_by_fid)
+            if int(type_filter or 0) == 0
+            else None
+        )
+        if fast_hit is not None:
+            files_raw, scan_anc, reported_cnt = fast_hit
+        else:
+            files_raw, scan_anc, reported_cnt = self.api.list_files_flat(scan_s, type_filter=type_filter)
         if not scan_anc and scan_s != "0":
             scan_anc = self.api.get_dir_ancestors(scan_s)
         scan_path = "/".join(nm for _, nm in scan_anc if nm)
 
-        if reported_cnt > 0 and len(files_raw) != reported_cnt:
+        if fast_hit is None and reported_cnt > 0 and len(files_raw) != reported_cnt:
             self._log(
                 f"[p115-tree] 首次平铺文件数 ({len(files_raw)}) 与接口 count ({reported_cnt}) 不一致，重试确认一次..."
             )

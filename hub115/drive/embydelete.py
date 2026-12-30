@@ -479,7 +479,7 @@ class EmbyDeleteService:
             if pid not in versions:
                 versions[pid] = {
                     _stem(cfg, x["name"]) for x in live.values() if not x["is_dir"] and x["id"] not in own_fids
-                    and split_stem_ext(x["name"])[1] in cfg.filters.video_exts
+                    and split_stem_ext(x["name"])[1] in cfg.filters.strm_exts
                 }
             if _sub_matches_video_stems(_stem(cfg, f["name"]), versions[pid]):
                 raise _Refuse(f"字幕同时属于云端的另一个版本: {f['name']}")

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -26,6 +27,8 @@ from pathlib import Path
 from typing import Callable, Optional
 from uuid import uuid4
 
+from api115.transport import KeepAlivePool
+
 from ..core.config import EmbyCfg
 from ..core.db import emby_claim_pending, emby_enqueue, emby_finish_claim
 from ..core.locks import acquire_lock_with_wait
@@ -35,6 +38,8 @@ LogFn = Callable[[str], None]
 _WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 _TYPE_PRIORITY = {"Deleted": 1, "Created": 2, "Modified": 3}
 _MEMORY_FLUSH_LOCK = threading.Lock()
+_EMBY_SYNC_POOL = KeepAlivePool(max_idle=4, idle_ttl=30.0)
+atexit.register(_EMBY_SYNC_POOL.clear)
 
 
 class _EmbyFlushBusyError(RuntimeError):
@@ -498,23 +503,26 @@ def _notify_emby_chunks(
             "Updates": [{"Path": p, "UpdateType": ut} for p, ut in chunk],
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={
-                "X-Emby-Token": emby_cfg.api_key,
-                "Content-Type": "application/json; charset=utf-8",
-                "User-Agent": "hub115/0.1",
-            },
-            method="POST",
-        )
+        headers = {
+            "X-Emby-Token": emby_cfg.api_key,
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "hub115/0.1",
+            "Connection": "keep-alive",
+        }
         try:
-            with urllib.request.urlopen(req, timeout=emby_cfg.timeout) as resp:
-                status = getattr(resp, "status", 200) or 200
-                if status >= 400:
-                    errors.append(f"HTTP {status}")
-                else:
-                    sent_indices.extend(range(idx, idx + len(chunk)))
+            status, reason, _rh, _raw = _EMBY_SYNC_POOL.send_bounded(
+                "POST",
+                endpoint,
+                body=body,
+                headers=headers,
+                timeout=float(emby_cfg.timeout),
+                reuse=True,
+                follow_redirects=0,
+            )
+            if status >= 300:
+                errors.append(f"HTTP {status}: {reason}" if reason else f"HTTP {status}")
+            else:
+                sent_indices.extend(range(idx, idx + len(chunk)))
         except urllib.error.HTTPError as exc:
             errors.append(f"HTTP {exc.code}: {exc.reason}")
         except Exception as exc:

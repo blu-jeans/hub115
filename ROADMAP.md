@@ -6,22 +6,23 @@
 
 ## 当前基线
 
-- **最新正式版**：`v0.12.13`（2026-12-29）
+- **最新正式版**：`v0.12.14`（2026-12-30）
 - **SQLite Schema**：`v10`
-- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`、`test_configpack.py`、`test_drive_star.py`、`test_drive_sorting.py`、`test_emby_queue.py`、`test_backup_move_cleanup.py`、`test_backup_fs_ops_finalize.py`、`test_perf_batch_small_and_makedirs.py`）
+- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`、`test_configpack.py`、`test_drive_star.py`、`test_drive_sorting.py`、`test_emby_queue.py`、`test_backup_move_cleanup.py`、`test_backup_fs_ops_finalize.py`、`test_perf_batch_small_and_makedirs.py`、`test_perf_direct_and_fast_tree.py`、`test_mirror_fast_listing.py`、`test_audio_strm_support.py`、`test_tasks_queue_cleanup.py`、`test_p115_extra_auth_relogin.py`）
 
 ---
 
 ## 待开发
 
 - [ ] **接口通道差异化限速调优**：结合实际接口特性细化只读与写通道的并发节流策略，在严守账号安全前提下降低限流概率并提升同步与浏览吞吐。
-- [ ] **超大目录高速扫描方案评估**：探索针对冷启动首次扫描、跨云预对比与大目录体积统计的高倍效目录拉取方案及安全边界。
 - [ ] **可选低码率转码流播放降级模式**：探索在弱网、高并发多人观看或播放池受限时提供可选降级播放开关（默认仍严格保持原盘画质 302 直链）。
-- [ ] **小文件下载异常兜底优化**：进一步增强小体积字幕与元数据偶发拉取异常时的容错回退能力。
 
 ---
 
 ## 已完成
+
+- [x] `2026-12-30 17:15` **全链路 4 大性能突破（高速大目录/镜像列举提速 3 倍+、音视频原生直链、小文件两级强校验救活与全链路 Keep-Alive 长连接池）**：落地高速平铺索引 + 万级批量补名通道并接入 115→115 镜像同步（近 6 万文件目标目录列举由 ~120s 降至 ~39s）、>8 万文件超大目录拉树、20 万级秒传预对比与小号池扫描；落地音视频原生播放直链优先与负缓存回退；落地字幕/小文件两级自动救活（长度 + SHA-1 强校验）；全链路 CDN/Emby 反代/刷库接入 `KeepAlivePool` 长连接复用与跨端口/跨主机敏感头隔离。
+- [x] `2026-12-30 16:30` **原生音乐 / 音频 STRM 完整支持、多 115 账号统一管理与任务中心精细化升级**：新增独立音频扩展名配置、免最小体积过滤、`.lrc` 歌词与 Emby `/Audio/{id}/stream.{ext}` 302 播放支持；主/副 115 账号全面统一管理（自定义显示名、双 Cookie 续登母端与防覆盖、速率调优与安全解绑）并精简左侧云列表去重；任务中心新增分阶段耗时条、源→目标清晰路由、待处理筛选视角、僵尸队列清理与 115 替换上传保留扩展名防重复改名。
 
 - [x] `2026-12-29 17:35` **小文件下载与多级目录创建请求优化**：优化外挂字幕与元数据批量下载的接口请求开销（严格长度与 SHA-1 双重校验，异常或连续未命中自动熔断回退常规拉取）；优化 `ensure_dir` 深层目录创建路径，在 OpenAPI 可用时减少逐级请求次数并保留完整回退链路。
 - [x] `2026-12-29 17:25` **完整合并社区 4 项可靠性与数据安全修复 PR（#53–#56，感谢 ResidualBlood）**：加固配置迁移崩溃恢复日志与短写原子落盘及中文映射缓存清理（#53）、Emby 通知队列短事务认领与跨进程锁防丢事件/防重推（#54）、跨存储「移动」改为逐文件核对版本后安全单文件删除与仅删空子目录（#55）、备份任务尾批 `fs_ops` 事务原子落盘与失败显式告警（#56）。

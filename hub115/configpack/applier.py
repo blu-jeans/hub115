@@ -17,6 +17,7 @@ import base64
 import copy
 import json
 import secrets
+import shutil
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -694,6 +695,34 @@ def apply_plan(
 
         # 提交成功，移除恢复日志
         _clear_recovery_journal(jp)
+
+        # 同步配置导入的附加 115 账号凭据目录（强制覆写旧续登文件，删除已移除账号目录）
+        p115_ops = ops.get("p115_accounts") or {}
+        if p115_ops:
+            from ..clouds.p115.registry import P115ExtraAccountRegistry
+
+            p115_reg = P115ExtraAccountRegistry(lambda: new_cfg, vault=vault)
+            for item in p115_ops.get("delete") or []:
+                d_old = p115_reg.cred_dir_for(int(item["id"]))
+                if d_old.exists():
+                    try:
+                        shutil.rmtree(d_old)
+                    except OSError:
+                        pass
+            for item in p115_ops.get("insert") or []:
+                ck_imp = str(item.get("cookie") or "").strip()
+                if ck_imp:
+                    try:
+                        p115_reg.sync_imported_cookie(int(item["id"]), ck_imp, clean_dir=True)
+                    except Exception:
+                        pass
+            for item in p115_ops.get("update") or []:
+                ck_imp = str(item.get("cookie") or "").strip()
+                if ck_imp:
+                    try:
+                        p115_reg.sync_imported_cookie(int(item["id"]), ck_imp, clean_dir=False)
+                    except Exception:
+                        pass
 
         # 若主账号 UID 发生切换，清理旧 OpenToken 与缓存摘要文件（避免旧号缓存污染新号）
         if ops.get("master_uid_changed"):

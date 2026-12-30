@@ -193,12 +193,11 @@ class BatchSmallFileUrlsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.read_url_bytes("https://q.115.com/x", max_bytes=api.SMALL_FILE_BATCH_MAX_BYTES + 1)
 
-        # 读到 max_bytes + 1 字节可被上层识别超长
-        fake_resp = mock.MagicMock()
-        fake_resp.__enter__.return_value = io.BytesIO(b"0123456789EXTRA")
-        with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+        # 读到 max_bytes + 1 字节可被上层识别超长（走 CDN Keep-Alive 连接池）
+        with mock.patch("api115.client.download_url_bytes", return_value=b"0123456789E") as dl_mock:
             blob = api.read_url_bytes("https://q.115.com/x", max_bytes=10)
         self.assertEqual(len(blob), 11)
+        self.assertEqual(dl_mock.call_args.kwargs["max_bytes"], 11)
 
         # 处于风控暂停窗口时拒绝拉取
         api.gate.pause.until = time.time() + 60.0

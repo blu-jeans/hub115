@@ -583,15 +583,79 @@
         const opBadge = isMove
             ? `<span class="badge b-amber">移动 move</span>`
             : (isSync ? `<span class="badge b-cyan">镜像 sync</span>` : `<span class="badge b-gray">增量 copy</span>`);
+        const nWaiting = j.n_waiting !== undefined && j.n_waiting !== null
+            ? Math.max(0, Number(j.n_waiting || 0))
+            : Math.max(0, Number(j.n_pending || 0) - nUploading - nNeedUp - nQuotaDef - nUncertain);
+        const nTotal = Number(j.n_total || 0);
+        const nDone = Number(j.n_done || 0);
+        const nRemain = Math.max(0, nTotal - nDone);
+        const pctStr = nTotal > 0 ? `${Math.min(100, (nDone / nTotal) * 100).toFixed(1)}%` : (j.state === "done" ? "100%" : "0%");
+        const stgList = Array.isArray(j.stage_timings) ? j.stage_timings : [];
+        const nowSec = Math.floor(Date.now() / 1000);
+        const fmtStg = (s, run) => s >= 60 ? `${Math.floor(s / 60)}m${Math.floor(s % 60)}s${run ? "…" : ""}` : (run ? `${Math.floor(s)}s…` : `${Number(s || 0).toFixed(1)}s`);
+        const stagesHtml = stgList.length
+            ? `<div class="rp-stages">${stgList.map((st) => {
+                const isR = isActive && st.state === "running";
+                const el = isR && Number(st.started_at || 0) > 0 ? Math.max(0, nowSec - Number(st.started_at)) : Number(st.sec || 0);
+                const nt = String(st.note || "").trim();
+                const sn = nt ? nt.split("·")[0].trim() : "";
+                return `<span class="rp-stg ${isR ? "running" : (st.state === "stopped" ? "stopped" : "done")}" title="${esc(`${st.label || st.key}：${fmtStg(el, isR)}${nt ? `（${nt}）` : ""}`)}">${isR ? '<i class="rp-stg-dot"></i>' : ""}<span>${esc(st.label || st.key)}</span><b class="mono">${fmtStg(el, isR)}</b>${sn && sn.length <= 12 ? `<em class="rp-stg-note">${esc(sn)}</em>` : ""}</span>`;
+            }).join('<span class="rp-stg-sep">›</span>')}</div>`
+            : "";
+        const srcEp = j.src_endpoint || opts.src_endpoint || {};
+        const dstEp = j.dst_endpoint || opts.dst_endpoint || {};
+        const fmtStor = (ep, k, fallback) => {
+            const live = String(ep.display_name || "").trim();
+            if (live) return live;
+            if (k === "115") {
+                const aid = Number(ep.account_id || 0);
+                const an = String(ep.account_name || ep.drive_name || "").trim();
+                return aid > 0 ? (an || `副号 #${aid}`) : (an || "115 主账号");
+            }
+            if (k === "gdrive") return String(ep.drive_name || fallback || "Google Drive").trim();
+            return String(ep.mount_name || ep.drive_name || (k === "local" ? "本机" : k.toUpperCase())).trim();
+        };
+        const rpIcon = (k) => {
+            if (k === "115") return `<img class="spd-ic" src="/static/icon-115.svg?v=1" alt="115">`;
+            if (k === "local" || k === "smb" || k === "sftp") return ic("folder");
+            return `<svg class="spd-ic" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>`;
+        };
+        const cleanP = (p) => {
+            let s = String(p || "").trim();
+            if (!s) return "/";
+            const ci = s.indexOf(":/");
+            if (ci > 0 && ci <= 28 && !s.startsWith("/")) s = s.slice(ci + 1);
+            return s.startsWith("/") ? s : ("/" + s);
+        };
+        const sStor = fmtStor(srcEp, srcKind, j.drive_name);
+        const dStor = fmtStor(dstEp, dstKind, "115 主账号");
+        const sPath = cleanP(srcEp.path || ((j.src && j.src[0] && j.src[0].name) || "/"));
+        const dPath = cleanP(dstEp.path || j.dst_path || "/");
+        const planTitle = String(j.rule_name || "").trim() || (j.rule_id ? `计划 #${j.rule_id}` : (isMove ? "手动跨盘移动" : (isSync ? "手动镜像同步" : "手动复制 / 秒传")));
+        const isPlanJob = !!(j.rule_name || j.rule_id);
+        const sCls = srcKind === "115" ? "k-115" : ((srcKind === "local" || srcKind === "smb" || srcKind === "sftp") ? "k-loc" : "k-gd");
+        const dCls = dstKind === "115" ? "k-115" : ((dstKind === "local" || dstKind === "smb" || dstKind === "sftp") ? "k-loc" : "k-gd");
         return `<div class="rp-card ${isActive ? "active" : ""}" data-rpcard="${j.id}">
             <div class="rp-card-h">
                 <div class="rp-card-title">
                     <span class="mono hint">#${j.id}</span>
-                    <b>${esc(j.drive_name || "源存储")}</b>
-                    <span class="hint">→</span>
-                    <span class="rp-dst" title="${esc(j.dst_path || j.dst_cid)}">${esc(j.dst_path || j.dst_cid)}</span>
+                    <span class="rp-plan-tag${isPlanJob ? "" : " manual"}">${isPlanJob ? "备份计划" : "手动"}</span>
+                    <b class="rp-plan-name">${esc(planTitle)}</b>
                 </div>
                 <span class="badge ${sm.cls}">${esc(sm.lbl)}</span>
+            </div>
+            <div class="rp-route compact">
+                <div class="rp-ep ${sCls}" title="${esc(`${sStor}:${sPath}`)}">
+                    <span class="rp-ep-role">源</span>
+                    <span class="rp-ep-cloud">${rpIcon(srcKind)}<b>${esc(sStor)}</b></span>
+                    <span class="rp-ep-path mono">${esc(sPath)}</span>
+                </div>
+                <span class="rp-route-arr" aria-hidden="true">→</span>
+                <div class="rp-ep ${dCls}" title="${esc(`${dStor}:${dPath}`)}">
+                    <span class="rp-ep-role">目标</span>
+                    <span class="rp-ep-cloud">${rpIcon(dstKind)}<b>${esc(dStor)}</b></span>
+                    <span class="rp-ep-path mono">${esc(dPath)}</span>
+                </div>
             </div>
             <div class="rp-meta-row">
                 ${modeBadge}
@@ -602,6 +666,7 @@
             </div>
             ${segBar}
             <div class="rp-stats" data-rpjstat="${j.id}">
+                ${nWaiting ? `<span class="st-wt">待处理 <b>${fmtNum(nWaiting)}</b></span>` : ""}
                 ${dstIs115 ? `<span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>` : `<span class="st-ok">完成 <b>${fmtNum(nRapidOk)}</b></span>`}
                 ${dstIs115 && nUploaded ? `<span class="st-up">实体上传 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
                 ${j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : ""}
@@ -614,8 +679,9 @@
                 ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
                 ${nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : ""}
                 ${j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : ""}
-                <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
+                <span class="mono hint" style="margin-left:auto">${fmtNum(nDone)}/${fmtNum(nTotal)} (${pctStr})${nRemain > 0 ? ` · 剩 ${fmtNum(nRemain)}` : ""}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
             </div>
+            ${stagesHtml}
             ${syncBarHtml}
             ${j.current_name && isActive ? `<div class="rp-cur mono" title="${esc(j.current_name)}">当前：${esc(j.current_name)}</div>` : ""}
             ${j.error ? `<div class="rp-err">${esc(j.error)}</div>` : ""}
@@ -717,14 +783,31 @@
             }
             return;
         }
+        const oj = R.jobs.find((x) => Number(x.id) === Number(R.detailJobId));
+        const nWait = oj
+            ? (oj.n_waiting !== undefined && oj.n_waiting !== null
+                ? Math.max(0, Number(oj.n_waiting || 0))
+                : Math.max(0, Number(oj.n_pending || 0) - Number(oj.n_uploading || 0) - Number(oj.n_need_upload || 0) - Number(oj.n_quota_deferred || 0) - Number(oj.n_uncertain || 0)))
+            : 0;
         const filters = [
-            ["all", "全部"], ["uploading", "正在上传"], ["need_upload", "待上传"], ["quota_deferred", "配额延后"],
-            ["ok", "成功"], ["exists", "已存在"], ["miss", "未命中"], ["failed", "失败"],
+            ["all", "全部", oj ? Number(oj.n_total || 0) : 0],
+            ["pending", "待处理", nWait],
+            ["uploading", "正在上传", oj ? Number(oj.n_uploading || 0) : 0],
+            ["need_upload", "待上传", oj ? Number(oj.n_need_upload || 0) : 0],
+            ["quota_deferred", "配额延后", oj ? Number(oj.n_quota_deferred || 0) : 0],
+            ["ok", "成功", oj ? Number(oj.n_ok || 0) : 0],
+            ["exists", "已存在", oj ? Number(oj.n_exists || 0) : 0],
+            ["miss", "未命中", oj ? Number(oj.n_miss || 0) : 0],
+            ["filtered", "已跳过", oj ? Number(oj.n_filtered || 0) : 0],
+            ["failed", "失败", oj ? (Number(oj.n_failed || 0) + Number(oj.n_uncertain || 0)) : 0],
         ];
         box.innerHTML = `
             <div class="rp-det-bar">
                 <div class="rp-det-pills">
-                    ${filters.map(([k, l]) => `<button type="button" class="${R.detailState === k ? "on" : ""}" data-rpdf="${k}">${l}</button>`).join("")}
+                    ${filters.map(([k, l, cnt]) => {
+                        const cls = [R.detailState === k ? "on" : "", k !== "all" && cnt === 0 ? "is-zero" : "", k === "pending" && cnt > 0 ? "is-wait" : ""].filter(Boolean).join(" ");
+                        return `<button type="button" class="${cls}" data-rpdf="${k}">${l}${oj && cnt > 0 ? ` <span class="mono" style="opacity:.82">${fmtNum(cnt)}</span>` : ""}</button>`;
+                    }).join("")}
                 </div>
                 <input class="input rp-det-q" id="rpDetSearch" value="${esc(R.detailQ)}" placeholder="筛选文件名或原因…">
             </div>
@@ -755,8 +838,13 @@
                 R.detailItems = [];
                 renderDrawerJobs();
             } else {
+                const targetJ = R.jobs.find((x) => Number(x.id) === Number(jid));
+                const isLiveOrPaused = !!(targetJ && (["queued", "scanning", "running", "waiting_sync", "cancelling", "paused"].includes(targetJ.state)));
+                const tw = targetJ ? Number(targetJ.n_waiting ?? targetJ.n_pending ?? 0) : 0;
                 R.detailJobId = Number(jid);
-                R.detailState = "all";
+                R.detailState = isLiveOrPaused && Number(targetJ.n_uploading || 0) > 0
+                    ? "uploading"
+                    : (isLiveOrPaused && tw > 0 ? "pending" : "all");
                 R.detailQ = "";
                 R.detailPage = 1;
                 R.detailTotal = 0;

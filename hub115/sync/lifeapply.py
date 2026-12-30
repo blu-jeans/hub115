@@ -429,7 +429,7 @@ class TreeIndex:
         if ev.file_id in self.file_owner or ev.file_id in self._removed:
             return False
         ext = extract_file_ext(ev.name).lower()
-        if ext and (ext in self.cfg.filters.video_exts or ext in self.cfg.subtitles.exts):
+        if ext and (ext in self.cfg.filters.strm_exts or ext in self.cfg.subtitles.exts):
             return False
         parent_own = self.dir_owner.get(ev.parent_id)
         if parent_own is not None and is_metadata_file(
@@ -442,7 +442,7 @@ class TreeIndex:
 
     def _is_media_or_sub_name(self, name: str) -> bool:
         ext = extract_file_ext(name).lower()
-        return bool(ext and (ext in self.cfg.filters.video_exts or ext in self.cfg.subtitles.exts))
+        return bool(ext and (ext in self.cfg.filters.strm_exts or ext in self.cfg.subtitles.exts))
 
     def _mark_stashed_tainted_if_hit(self, cid: str) -> None:
         for st in self._stashed.values():

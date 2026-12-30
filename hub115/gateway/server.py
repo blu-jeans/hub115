@@ -181,7 +181,11 @@ class GatewayRuntime:
 
         def _fetch() -> DirectLink:
             assert self.api is not None
-            url_obj = self.api.get_download_url(target.pickcode, user_agent=ua, strict=True)
+            play_fn = getattr(self.api, "get_play_download_url", None)
+            if callable(play_fn) and callable(getattr(type(self.api), "get_play_download_url", None)):
+                url_obj = play_fn(target.pickcode, user_agent=ua, file_name=target.name, strict=True)
+            else:
+                url_obj = self.api.get_download_url(target.pickcode, user_agent=ua, strict=True)
             url_str = str(url_obj or "").strip()
             if not url_str or not url_str.startswith(("http://", "https://")):
                 raise RuntimeError(f"115 未返回有效下载直链 (pickcode={target.pickcode})")

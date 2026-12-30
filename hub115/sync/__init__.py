@@ -722,6 +722,19 @@ def run_sync(
                 for mcfg, expected_cid in need_cloud_fetch:
                     if mcfg.name in aborted_map:
                         continue
+                    known_mtimes: Optional[dict[str, tuple[int, str, int]]] = None
+                    try:
+                        db_m_pre = load_mapping_row(conn, mcfg.name)
+                        if db_m_pre is not None:
+                            known_mtimes = {
+                                str(r["fid"]): (int(r["size"] or 0), str(r["sha1"] or "").upper(), int(r["mtime"] or 0))
+                                for r in conn.execute(
+                                    "SELECT fid, size, sha1, mtime FROM master_files WHERE mapping_id = ? AND mtime > 0",
+                                    (db_m_pre.id,),
+                                ).fetchall()
+                            }
+                    except Exception:
+                        known_mtimes = None
                     try:
                         tree = load_remote_tree(
                             sess.api,
@@ -731,6 +744,7 @@ def run_sync(
                             include_subtitles=_effective_subs(cfg, mcfg, no_subs),
                             type_filter=mcfg.files_type_filter,
                             life_cursor=pre_life_id,
+                            known_mtime_by_fid=known_mtimes,
                             logger=logger,
                         )
                         fresh_trees[mcfg.name] = tree

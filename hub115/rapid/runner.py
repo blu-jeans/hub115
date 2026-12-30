@@ -20,7 +20,12 @@ from typing import Optional
 
 from ..core.config import HubConfig
 from ..core.db import connect, transaction
-from .dao import rapid_job_get, rapid_job_next_queued, rapid_job_recover_crashed, rapid_job_set_control
+from .dao import (
+    rapid_job_get,
+    rapid_job_next_queued,
+    rapid_job_recover_crashed,
+    rapid_job_set_control,
+)
 
 
 class RapidRunner:

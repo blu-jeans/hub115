@@ -21,6 +21,8 @@ from typing import Any, Callable, Optional
 
 from api115 import (
     BatchFatalError,
+    BudgetExceededError,
+    CallAbortedError,
     NativeCookieClient,
     P115ApiClient,
     P115Gate,
@@ -1075,7 +1077,53 @@ class AccountManager:
                     conn0.execute("UPDATE accounts SET cache_dir_cid=?, updated_at=? WHERE id=?", (str(cid), utc_now_iso(), acc.id))
             finally:
                 conn0.close()
-        files, _anc, reported = api.list_files_flat(str(cid))
+        # 优先使用 5,000/页高速列文件通道（自带 40 位 SHA-1），仅对新入库条目按需补文件名；异常或不完整自动回退
+        files: list[dict[str, Any]] = []
+        reported = 0
+        used_fast = False
+        cc = getattr(api, "cookie_client", None)
+        if str(cid) != "0" and cc is not None and getattr(cc, "cookies_str", "") and callable(getattr(api, "list_files_fast", None)):
+            try:
+                fast_files, fast_rep = api.list_files_fast(str(cid), include_sha1=True)
+                if fast_rep == 0 or len(fast_files) >= fast_rep:
+                    used_fast = True
+                    reported = fast_rep or len(fast_files)
+                    conn_ex = self._open_db()
+                    try:
+                        ex_names = {
+                            str(r["sha1"]).upper(): str(r["name"] or "")
+                            for r in conn_ex.execute(
+                                "SELECT sha1, name FROM account_files WHERE account_id = ? AND name <> ''",
+                                (acc.id,),
+                            ).fetchall()
+                        }
+                    finally:
+                        conn_ex.close()
+                    need_name_fids = [
+                        str(f["id"])
+                        for f in fast_files
+                        if len(str(f.get("sha1") or "")) == 40 and str(f["sha1"]).upper() not in ex_names and f.get("id")
+                    ]
+                    skim_map: dict[str, dict[str, Any]] = {}
+                    if need_name_fids and callable(getattr(api, "skim_file_names", None)):
+                        try:
+                            skim_map = api.skim_file_names(need_name_fids)
+                        except (BatchFatalError, BudgetExceededError, CallAbortedError):
+                            raise
+                        except Exception:
+                            skim_map = {}
+                    for f in fast_files:
+                        sha_u = str(f.get("sha1") or "").strip().upper()
+                        fid_s = str(f.get("id") or "").strip()
+                        nm_s = ex_names.get(sha_u) or str((skim_map.get(fid_s) or {}).get("name") or "")
+                        files.append({**f, "name": nm_s})
+            except (BatchFatalError, BudgetExceededError, CallAbortedError):
+                raise
+            except Exception as exc:
+                self._log(f"[accounts] 高速扫描账号 #{acc.id} 失败，自动回退常规平铺列举: {exc}")
+                used_fast = False
+        if not used_fast:
+            files, _anc, reported = api.list_files_flat(str(cid))
         now = utc_now_iso()
         rows: list[tuple[Any, ...]] = []
         total_bytes = 0

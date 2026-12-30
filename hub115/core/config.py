@@ -43,6 +43,25 @@ DEFAULT_VIDEO_EXTS: tuple[str, ...] = (
     ".vob",
 )
 
+DEFAULT_AUDIO_EXTS: tuple[str, ...] = (
+    ".aac",
+    ".aif",
+    ".aiff",
+    ".alac",
+    ".ape",
+    ".dff",
+    ".dsf",
+    ".flac",
+    ".m4a",
+    ".mka",
+    ".mp3",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".wma",
+    ".wv",
+)
+
 DEFAULT_SUBTITLE_EXTS: tuple[str, ...] = (
     ".srt",
     ".ass",
@@ -51,6 +70,7 @@ DEFAULT_SUBTITLE_EXTS: tuple[str, ...] = (
     ".sup",
     ".idx",
     ".sub",
+    ".lrc",
 )
 
 DEFAULT_METADATA_EXTS: tuple[str, ...] = (".nfo", ".jpg", ".jpeg", ".png", ".webp")
@@ -72,6 +92,11 @@ class AccountCfg:
     rate: float = HARD_MAX_RATE
     cookie_only: bool = False
     lock_wait_seconds: float = 0.0
+    name: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.name.strip() or "115 主账号"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +105,15 @@ class FilterCfg:
     min_video_size_mb: float = 0.0
     exclude_dir_names: frozenset[str] = frozenset(d.casefold() for d in DEFAULT_EXCLUDE_DIRS)
     exclude_regex: tuple[re.Pattern[str], ...] = ()
+    audio_exts: frozenset[str] = frozenset(DEFAULT_AUDIO_EXTS)
 
     @property
     def min_video_size_bytes(self) -> int:
         return max(0, int(self.min_video_size_mb * 1024 * 1024))
+
+    @property
+    def strm_exts(self) -> frozenset[str]:
+        return self.video_exts | self.audio_exts
 
 
 @dataclass(frozen=True, slots=True)
@@ -650,14 +680,14 @@ class HubConfig:
         on = self.metadata.enabled if mapping.metadata is None else mapping.metadata
         if not on or mapping.files_type_filter == 4:
             return frozenset()
-        return self.metadata.exts - self.filters.video_exts - self.subtitles.exts
+        return self.metadata.exts - self.filters.strm_exts - self.subtitles.exts
 
     def metadata_upload_exts(self, mapping: MappingCfg) -> frozenset[str]:
         """某映射允许回传 115 的扩展名；空集表示关闭（需全局开关与映射开关同时打开）。"""
         if not (self.metadata.upload_enabled and mapping.enabled and mapping.metadata_upload):
             return frozenset()
         never = {".strm", ".part", ".tmp", ".temp", ".crdownload", ".!qb"}
-        return self.metadata.upload_exts - self.filters.video_exts - self.subtitles.exts - never
+        return self.metadata.upload_exts - self.filters.strm_exts - self.subtitles.exts - never
 
 
 def resolve_config_path(explicit: str = "") -> Path:
@@ -804,6 +834,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         rate=rate_val,
         cookie_only=bool(acc_raw.get("cookie_only", False)),
         lock_wait_seconds=lock_wait,
+        name=str(acc_raw.get("name") or "").strip()[:40],
     )
 
     # ---- filters
@@ -813,6 +844,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     video_exts = _norm_exts(flt_raw.get("video_exts"), DEFAULT_VIDEO_EXTS, "filters.video_exts")
     if not video_exts:
         raise ConfigError("filters.video_exts 不能为空")
+    audio_exts = _norm_exts(flt_raw.get("audio_exts"), DEFAULT_AUDIO_EXTS, "filters.audio_exts")
     min_mb = _as_float(flt_raw.get("min_video_size_mb"), 0.0, "filters.min_video_size_mb")
     if min_mb < 0:
         raise ConfigError("filters.min_video_size_mb 不能为负数")
@@ -836,6 +868,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
 
     filters = FilterCfg(
         video_exts=video_exts,
+        audio_exts=audio_exts,
         min_video_size_mb=min_mb,
         exclude_dir_names=exclude_dir_names,
         exclude_regex=tuple(compiled_re),
@@ -1474,6 +1507,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
 
 __all__ = [
     "DEFAULT_VIDEO_EXTS",
+    "DEFAULT_AUDIO_EXTS",
     "DEFAULT_SUBTITLE_EXTS",
     "DEFAULT_METADATA_EXTS",
     "DEFAULT_EXCLUDE_DIRS",

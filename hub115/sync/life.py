@@ -80,6 +80,7 @@ from .remote import (
     _peek_cookie_uid,
     build_tree_from_db,
     dir_parts_excluded,
+    is_internal_temp_file,
     load_subtree_payload,
     load_tree_cache,
     peek_tree_cache_meta,
@@ -802,7 +803,7 @@ class LifeEngine:
         if not new_rows:
             return 0, 0, set()
 
-        video_exts = self.cfg.filters.video_exts
+        video_exts = self.cfg.filters.strm_exts
         sub_exts = self.cfg.subtitles.exts
         batch_dir_cids = {
             str(r["file_id"]) for r in new_rows if int(r["type"]) in _DIR_CREATE_OR_MOVE_TYPES
@@ -816,7 +817,10 @@ class LifeEngine:
             pid = str(r["parent_id"] or "").strip()
             if not pid or pid == "0" or pid in seen_p or pid in batch_dir_cids:
                 continue
-            ext = extract_file_ext(str(r.get("name") or "")).lower()
+            rname = str(r.get("name") or "")
+            if is_internal_temp_file(rname):
+                continue
+            ext = extract_file_ext(rname).lower()
             if ext not in video_exts and ext not in sub_exts:
                 continue
             seen_p.add(pid)

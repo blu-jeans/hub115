@@ -398,7 +398,7 @@ def lz4_block_decompress(src: bytes | bytearray | memoryview) -> bytes:
 
 
 def lz4_decompress_115(source: bytes | bytearray | memoryview) -> bytes:
-    """解压 115 uploadinit 返回的 2 字节小端分块 LZ4 响应（兼容块尾 AES 填充字节）。"""
+    """解压 115 ECDH 响应的 2 字节小端分块 LZ4 载荷（支持任意多 8 KiB 分块，自动跳过尾部 AES 填充字节）。"""
     v = memoryview(source).cast("B")
     out = bytearray()
     pos = 0
@@ -411,15 +411,13 @@ def lz4_decompress_115(source: bytes | bytearray | memoryview) -> bytes:
         if pos + blk_len > n:
             break
         try:
-            out.extend(lz4_block_decompress(v[pos : pos + blk_len]))
+            chunk = lz4_block_decompress(v[pos : pos + blk_len])
         except ValueError:
-            if out:
+            if out and (n - (pos - 2)) <= 16:
                 break
             raise
+        out.extend(chunk)
         pos += blk_len
-        # 单块完整 JSON 后面可能紧跟 AES padding，避免误将 padding 当作下一块
-        if out[:1] == b"{" and out.rstrip().endswith(b"}"):
-            break
     return bytes(out)
 
 
@@ -428,14 +426,18 @@ def ecdh_aes_encrypt(data: bytes | bytearray, aes_key: bytes = AES_KEY, aes_iv: 
 
 
 def ecdh_aes_decrypt(cipher_data: bytes | bytearray, aes_key: bytes = AES_KEY, aes_iv: bytes = AES_IV) -> bytes:
-    """解密 115 4.0 uploadinit 响应：自动剥离尾部 12 字节协议尾后做 AES-128-CBC 解密并解压分块 LZ4。"""
+    """解密 115 ECDH 响应：剥离尾部 12 字节协议尾后做 AES-128-CBC 解密并解压分块 LZ4。"""
     raw = bytes(cipher_data)
     if len(raw) >= 28 and len(raw) % 16 == 12:
         raw = raw[:-12]
     # LZ4 分块头部自带 2 字节小端精确块长，不能做 PKCS7 unpad 以免误截断块尾
     decrypted = aes_cbc_decrypt(raw, aes_key, aes_iv, unpad=False)
-    if decrypted[:1] == b"{":
-        return decrypted.rstrip(b"\x00")
+    # 严禁仅凭首字节 0x7B ('{') 判明文：8 KiB LZ4 块长低字节有 1/256 概率恰好为 0x7B！
+    # 而 b'{"' 作为小端 uint16 为 8827，大于 8 KiB LZ4 最大压缩块长 (<=8240)，绝无碰撞可能
+    if decrypted.startswith((b'{"', b'["', b"[{", b"{}", b"[]")):
+        stripped = decrypted.rstrip(b"\x00")
+        if stripped.endswith((b"}", b"]")):
+            return stripped
     return lz4_decompress_115(decrypted)
 
 

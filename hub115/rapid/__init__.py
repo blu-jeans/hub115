@@ -7,6 +7,7 @@ from .budget import BufferPool, ByteRateLimiter, TransferBudget
 from .dao import (
     ACTIVE_JOB_STATES,
     TERMINAL_JOB_STATES,
+    rapid_item_dismiss,
     rapid_job_active_transfers,
     rapid_job_create,
     rapid_job_delete,
@@ -39,6 +40,7 @@ __all__ = [
     "rapid_job_next_queued",
     "rapid_job_recover_crashed",
     "rapid_job_set_control",
+    "rapid_item_dismiss",
     "rapid_job_retry_items",
     "rapid_job_delete",
     "rapid_job_recount",

@@ -215,6 +215,14 @@ def resolve_mapping_cid(api: P115ApiClient, mapping_cfg: MappingCfg) -> tuple[st
     raise ConfigError(f"无法解析 mapping '{mapping_cfg.name}' 的 cloud 目标: {mapping_cfg.cloud!r}")
 
 
+_INTERNAL_TMP_FILE_RE = re.compile(r"\.hub115tmp_\d+(?:$|\.)", re.IGNORECASE)
+
+
+def is_internal_temp_file(name: str) -> bool:
+    """识别 hub115 覆盖上传阶段生成的临时文件名（如 foo.hub115tmp_123.mkv），避免被扫描或生活事件生成多余 STRM。"""
+    return bool(name and _INTERNAL_TMP_FILE_RE.search(name))
+
+
 def _matches_any_regex(text: str, patterns: Sequence[Any]) -> bool:
     return any(p.search(text) for p in patterns)
 
@@ -238,12 +246,14 @@ def classify_file(
     files_type_filter: int = 0,
 ) -> Optional[Literal["video", "subtitle"]]:
     """统一文件分类函数（全量与生活事件增量共用，确保过滤规则逐字节一致）。"""
-    if not name or _matches_any_regex(name, cfg.filters.exclude_regex):
+    if not name or is_internal_temp_file(name) or _matches_any_regex(name, cfg.filters.exclude_regex):
         return None
     ext = extract_file_ext(name).lower()
     if ext in cfg.filters.video_exts:
         if int(size or 0) < cfg.filters.min_video_size_bytes:
             return None
+        return "video"
+    if int(files_type_filter or 0) != 4 and ext in cfg.filters.audio_exts:
         return "video"
     if include_subs and int(files_type_filter or 0) != 4 and ext in cfg.subtitles.exts:
         return "subtitle"
@@ -252,7 +262,7 @@ def classify_file(
 
 def is_metadata_file(name: str, cfg: HubConfig, exts: frozenset[str]) -> bool:
     """exts 为该映射生效的元数据扩展名（cfg.metadata_exts），空集恒为 False。"""
-    if not exts or not name or _matches_any_regex(name, cfg.filters.exclude_regex):
+    if not exts or not name or is_internal_temp_file(name) or _matches_any_regex(name, cfg.filters.exclude_regex):
         return False
     return extract_file_ext(name).lower() in exts and not name.casefold().endswith("-mediainfo.json")
 
@@ -326,6 +336,7 @@ def load_remote_tree(
     include_subtitles: Optional[bool] = None,
     type_filter: Optional[int] = None,
     life_cursor: int = 0,
+    known_mtime_by_fid: Optional[Mapping[str, tuple[int, str, int]]] = None,
     logger: Optional[LogFn] = None,
 ) -> RemoteTree:
     """
@@ -354,6 +365,7 @@ def load_remote_tree(
             out_cid=scan_cid,
             load_out_index=False,
             type_filter=eff_type_filter,
+            known_mtime_by_fid=known_mtime_by_fid,
         )
     except FileNotFoundError as exc:
         raise MappingAbortError(f"mapping '{mapping_cfg.name}' 扫描根目录 (cid={scan_cid}) 已被删除或不可访问: {exc}") from exc
@@ -424,6 +436,7 @@ def load_remote_tree(
     listed_count = len(snap.files)
     reported_count = int(getattr(snap, "files_reported_count", 0) or 0)
     video_exts = cfg.filters.video_exts
+    audio_exts = cfg.filters.audio_exts
     min_video_bytes = cfg.filters.min_video_size_bytes
     subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
     sub_exts = cfg.subtitles.exts
@@ -456,7 +469,7 @@ def load_remote_tree(
         fname = str(f.get("name") or "")
         if not fname:
             continue
-        if _matches_any_regex(fname, exclude_regex):
+        if is_internal_temp_file(fname) or _matches_any_regex(fname, exclude_regex):
             continue
 
         ext = extract_file_ext(fname).lower()
@@ -467,8 +480,8 @@ def load_remote_tree(
 
         if is_metadata_file(fname, cfg, meta_exts):
             meta_files[fid] = RemoteFile(fid, fpid, fname, size, sha1, pickcode, mtime, (), ext, "metadata")
-        elif ext in video_exts:
-            if size < min_video_bytes:
+        elif ext in video_exts or (eff_type_filter != 4 and ext in audio_exts):
+            if ext in video_exts and size < min_video_bytes:
                 continue
             rf = RemoteFile(
                 fid=fid,

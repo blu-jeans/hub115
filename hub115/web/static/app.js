@@ -1640,29 +1640,92 @@
         </div>`;
     }
 
+    let masterTarget = null; // null = 主账号，否则为附加 115 账号对象 { id, name, uid_masked, user_name, app, auth_configured, auth_app, auth_uid_masked }
+
+    function _curMasterModalAcc() {
+        if (masterTarget) return masterTarget;
+        return S.master || {};
+    }
+
     function setMasterRole(role) {
         masterRole = role === "auth" ? "auth" : "work";
         stopMasterQr(); masterQrSid = null; masterQrOk = false;
         $$("#masterRoleSeg button").forEach((b) => b.classList.toggle("on", b.dataset.role === masterRole));
         $("#mfQrBox").style.display = "none";
         $("#mfCookie").value = "";
-        const m = S.master || {};
+        const isExtra = !!masterTarget;
+        const m = _curMasterModalAcc();
+        const labelNm = isExtra ? (m.name || `115 #${m.id}`) : "115 主账号";
+        const workTabBtn = $('#masterRoleSeg button[data-role="work"]');
+        const authTabBtn = $('#masterRoleSeg button[data-role="auth"]');
+        if (workTabBtn) workTabBtn.textContent = isExtra ? `${labelNm} 工作 Cookie（必需）` : "主账号工作 Cookie（必需）";
+        if (authTabBtn) {
+            authTabBtn.textContent = m.auth_configured ? "双 Cookie 续登母端（已配置）" : "双 Cookie 续登母端（可选）";
+        }
+        const stBox = $("#masterRoleStatus");
         if (masterRole === "auth") {
-            $("#masterModalTitle").textContent = "配置主账号双 Cookie 续登母端（可选）";
-            $("#masterRoleHint").textContent = "母端绑定另一个闲置设备端（例如 qipad / 鸿蒙），工作端失效时自动无感重签。注意：必须使用同一个 115 大号扫码，且设备端绝不能与当前工作端（" + (m.app || "wechatmini") + "）相同！";
+            $("#masterModalTitle").textContent = m.auth_configured ? `${labelNm} · 双 Cookie 续登母端（已配置）` : `配置 ${labelNm} 双 Cookie 续登母端（可选）`;
+            $("#masterRoleHint").textContent = `母端绑定另一个闲置设备端（例如 qipad / 鸿蒙），工作端失效时自动无感重签。注意：必须使用同一个 115 账号扫码，且设备端绝不能与当前工作端（${m.app || "wechatmini"}）相同！`;
             $("#mfQrApp").value = (m.app === "qipad") ? "harmony" : "qipad";
-            $("#mfPathHint").textContent = "保存后自动与主账号工作 Cookie 配合实现无人值守续登。";
+            $("#mfPathHint").textContent = "保存后自动与工作 Cookie 配合实现无人值守续登。";
+            if (stBox) {
+                if (m.auth_configured) {
+                    const parts = [];
+                    if (m.auth_uid_masked) parts.push(`UID ${m.auth_uid_masked}`);
+                    if (m.auth_app) parts.push(`设备端 ${m.auth_app}`);
+                    stBox.style.display = "block";
+                    stBox.innerHTML = `<div class="gd-test-h">✓ 已配置双 Cookie 自动续登母端${parts.length ? " · " + esc(parts.join(" · ")) : ""}</div>
+                        <div class="gd-test-sub">当前已生效，无需重复配置；如需更换母端可重新扫码或粘贴新 Cookie 覆盖保存。</div>`;
+                } else {
+                    stBox.style.display = "none";
+                }
+            }
         } else {
-            $("#masterModalTitle").textContent = m.configured ? "更换 / 重登 115 主账号（大号冷库）" : "登录 115 主账号（大号冷库）";
-            $("#masterRoleHint").textContent = "大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo，不承担对外播放流量；保存后自动免扫码签发官方 OpenAPI 令牌，Docker 容器将自动拉起 MediaInfo 网关。";
+            const isConf = isExtra ? !!m.has_cookie : !!m.configured;
+            $("#masterModalTitle").textContent = isConf ? `更换 / 重登 ${labelNm}` : `登录 ${labelNm}`;
+            $("#masterRoleHint").textContent = isExtra
+                ? "独立保存该 115 账号凭据并自动签发 OpenAPI 令牌，与主账号及其他 115 账号 100% 物理隔离。"
+                : "大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo，不承担对外播放流量；保存后自动免扫码签发官方 OpenAPI 令牌，Docker 容器将自动拉起 MediaInfo 网关。";
             $("#mfQrApp").value = "wechatmini";
-            $("#mfPathHint").textContent = m.cookie_path ? ("保存路径: " + m.cookie_path) : "";
+            $("#mfPathHint").textContent = (!isExtra && m.cookie_path) ? ("保存路径: " + m.cookie_path) : "凭据以 0600 权限独立加密存储于本地。";
+            if (stBox) {
+                if (isConf) {
+                    const parts = [];
+                    if (m.user_name) parts.push(m.user_name);
+                    if (m.uid_masked) parts.push(`UID ${m.uid_masked}`);
+                    if (m.app) parts.push(`设备端 ${m.app}`);
+                    stBox.style.display = "block";
+                    stBox.innerHTML = `<div class="gd-test-h">✓ 当前账号已登录${parts.length ? " · " + esc(parts.join(" · ")) : ""}</div>
+                        <div class="gd-test-sub">重新扫码或粘贴 Cookie 将更新工作凭据。</div>`;
+                } else {
+                    stBox.style.display = "none";
+                }
+            }
         }
     }
 
-    function openMasterModal(role) {
-        setMasterRole(role || "work");
+    function openMasterModal(role, extraAcc) {
+        masterTarget = (extraAcc && extraAcc.id) ? Object.assign({}, extraAcc) : null;
+        const effRole = role || "work";
+        setMasterRole(effRole);
         $("#masterModal").classList.add("show");
+        if (!masterTarget && (!S.master || S.master.auth_configured === undefined)) {
+            api("/api/drive/shortcuts").then((d) => {
+                if (!d || !d.profile) return;
+                const pf = d.profile;
+                S.master = Object.assign({}, S.master || {}, {
+                    configured: !!d.configured,
+                    uid_masked: pf.uid_masked || d.uid_masked || "",
+                    user_name: pf.user_name || "",
+                    app: pf.app || "",
+                    auth_disabled: !!pf.auth_disabled,
+                    auth_configured: !!pf.auth_configured,
+                    auth_app: pf.auth_app || "",
+                    auth_uid_masked: pf.auth_uid_masked || "",
+                });
+                if (!masterTarget && $("#masterModal").classList.contains("show")) setMasterRole(masterRole);
+            }).catch(() => {});
+        }
     }
 
     let masterAutoProbed = false;
@@ -2455,16 +2518,18 @@
         async function saveMasterNow(fromAuto) {
             if (masterSaving) return;
             const rawCk = $("#mfCookie").value.trim();
+            const isExtra = !!masterTarget;
+            const qrPollBase = isExtra ? "/api/p115-accounts/qr/poll/" : "/api/master/qr/poll/";
             // 若用户手动点保存而轮询刚差半拍，先即刻补查一次状态
             if (!masterQrOk && !rawCk && masterQrSid) {
                 try {
-                    const p = await api("/api/master/qr/poll/" + encodeURIComponent(masterQrSid));
+                    const p = await api(qrPollBase + encodeURIComponent(masterQrSid));
                     if (p.status === "confirmed") masterQrOk = true;
                     else if (p.status === "error") { toast(p.message || "扫码换取凭据失败，请重新扫码", "err"); return; }
                 } catch (e) {}
             }
             if (!masterQrOk && !rawCk) {
-                if (!fromAuto) toast("请先在手机 115 App 扫码并点击确认，或粘贴主账号 Cookie", "err");
+                if (!fromAuto) toast("请先在手机 115 App 扫码并点击确认，或粘贴账号 Cookie", "err");
                 return;
             }
             const btn = $("#masterSaveBtn");
@@ -2474,24 +2539,39 @@
             btn.textContent = "验证并保存中…";
             if (fromAuto) $("#mfQrState").textContent = "✅ 手机已确认！正在自动验证并签发 OpenAPI…";
             try {
-                const r = await api("/api/master/save", {
-                    body: { role: masterRole, cookie: rawCk, session_id: masterQrOk ? masterQrSid : "", login_app: $("#mfQrApp").value },
-                });
-                stopMasterQr(); masterQrSid = null; masterQrOk = false;
-                $("#masterModal").classList.remove("show");
-                if (r.master) syncMasterUI(r.master);
-                toast(masterRole === "auth" ? "续登母 Cookie 已保存" : `主账号 (${(r.master && r.master.uid_masked) || ""}) 已保存并激活！`, "ok");
-                if (S.page === "pool") loadPoolPage().catch(() => {});
-                else if (S.page === "sync") loadSyncPage().catch(() => {});
-                else if (S.page === "dashboard") loadDashboard().catch(() => {});
-                else if (S.page === "drive" && window.HubDrive && typeof window.HubDrive.onMasterSaved === "function") {
-                    window.HubDrive.onMasterSaved(masterRole).catch(() => {});
-                }
-                else if (S.page === "backup" && window.HubBackup && typeof window.HubBackup.load === "function") {
-                    window.HubBackup.load().catch(() => {});
-                }
-                else if (S.page === "tasks" && window.HubTasks && typeof window.HubTasks.refresh === "function") {
-                    window.HubTasks.refresh().catch(() => {});
+                if (isExtra) {
+                    const aid = Number(masterTarget.id);
+                    const r = await api(`/api/p115-accounts/${aid}`, {
+                        method: "PATCH",
+                        body: { role: masterRole, cookie: rawCk, session_id: masterQrOk ? masterQrSid : "" },
+                    });
+                    stopMasterQr(); masterQrSid = null; masterQrOk = false;
+                    $("#masterModal").classList.remove("show");
+                    toast(masterRole === "auth" ? `「${masterTarget.name}」续登母 Cookie 已保存` : `「${(r.account && r.account.name) || masterTarget.name}」凭据已更新并激活！`, "ok");
+                    if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+                    if (window.HubDrive && typeof window.HubDrive.onMasterSaved === "function") {
+                        window.HubDrive.onMasterSaved(masterRole, aid).catch(() => {});
+                    }
+                } else {
+                    const r = await api("/api/master/save", {
+                        body: { role: masterRole, cookie: rawCk, session_id: masterQrOk ? masterQrSid : "", login_app: $("#mfQrApp").value },
+                    });
+                    stopMasterQr(); masterQrSid = null; masterQrOk = false;
+                    $("#masterModal").classList.remove("show");
+                    if (r.master) syncMasterUI(r.master);
+                    toast(masterRole === "auth" ? "续登母 Cookie 已保存" : `主账号 (${(r.master && r.master.uid_masked) || ""}) 已保存并激活！`, "ok");
+                    if (S.page === "pool") loadPoolPage().catch(() => {});
+                    else if (S.page === "sync") loadSyncPage().catch(() => {});
+                    else if (S.page === "dashboard") loadDashboard().catch(() => {});
+                    else if (S.page === "drive" && window.HubDrive && typeof window.HubDrive.onMasterSaved === "function") {
+                        window.HubDrive.onMasterSaved(masterRole).catch(() => {});
+                    }
+                    else if (S.page === "backup" && window.HubBackup && typeof window.HubBackup.load === "function") {
+                        window.HubBackup.load().catch(() => {});
+                    }
+                    else if (S.page === "tasks" && window.HubTasks && typeof window.HubTasks.refresh === "function") {
+                        window.HubTasks.refresh().catch(() => {});
+                    }
                 }
             } catch (e) {
                 $("#mfQrState").textContent = "❌ 保存失败：" + e.message;
@@ -2504,17 +2584,20 @@
         }
         $("#mfQrBtn").onclick = async () => {
             stopMasterQr(); masterQrOk = false;
+            const isExtra = !!masterTarget;
             try {
-                const r = await api("/api/master/qr/start", { body: { role: masterRole, app: $("#mfQrApp").value } });
+                const r = await api(isExtra ? "/api/p115-accounts/qr/start" : "/api/master/qr/start", {
+                    body: isExtra ? { app: $("#mfQrApp").value } : { role: masterRole, app: $("#mfQrApp").value },
+                });
                 const sid = r.session_id;
                 masterQrSid = sid;
-                $("#mfQrImg").src = "/api/master/qr/image/" + encodeURIComponent(sid) + "?t=" + Date.now();
+                $("#mfQrImg").src = (isExtra ? "/api/p115-accounts/qr/image/" : "/api/master/qr/image/") + encodeURIComponent(sid) + "?t=" + Date.now();
                 $("#mfQrBox").style.display = "flex";
-                $("#mfQrState").textContent = `请用 115 App 扫码确认（${r.app_label}）…`;
+                $("#mfQrState").textContent = `请用 115 App 扫码确认（${r.app_label || $("#mfQrApp").value}）…`;
                 const pollNext = async () => {
                     if (masterQrSid !== sid) return;
                     try {
-                        const p = await api("/api/master/qr/poll/" + encodeURIComponent(sid));
+                        const p = await api((isExtra ? "/api/p115-accounts/qr/poll/" : "/api/master/qr/poll/") + encodeURIComponent(sid));
                         if (masterQrSid !== sid) return;
                         if (p.status === "scanned") {
                             $("#mfQrState").textContent = "已扫码，请在手机点击确认登录…";
@@ -2873,7 +2956,7 @@
     // 暴露轻量公共桥接供独立模块（如 drive.js）复用，避免 app.js 继续膨胀
     window.Hub = {
         $, $$, esc, ic, hydrate, api, toast, confirmDlg, copyText,
-        fmtBytes, fmtNum, fmtShortTs, fmtYmdHm, go, openMasterModal,
+        fmtBytes, fmtNum, fmtShortTs, fmtYmdHm, go, openMasterModal, syncMasterUI,
         syncPageSizeSelect, promptPageSize, renderPager, parseGoPage, saveLastRoute,
     };
 
