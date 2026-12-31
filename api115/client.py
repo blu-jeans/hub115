@@ -86,6 +86,7 @@ COOKIE_BATCH_RENAME_THRESHOLD = 5
 OPEN_MOVE_CHUNK = 50_000
 OPEN_DELETE_CHUNK = 200
 DEFAULT_FILES_PAGE_SIZE = 1150
+PROBE_MIN_SIZE = 1 << 20
 DEFAULT_FOLDERS_PAGE_SIZE = 5000
 
 _VIDEO_PLAY_EXTS: frozenset[str] = frozenset({
@@ -2626,6 +2627,27 @@ class P115ApiClient:
         if isinstance(resp, Mapping) and resp.get("found") and isinstance(resp.get("data"), Mapping):
             return dict(resp["data"])
         return None
+
+    def probe_sha1(self, sha1: str, size: int) -> dict[str, Any]:
+        """
+        探测 115 全站（不限本账号）是否存有 sha1+size 对应内容，不写入网盘：只发 initupload 第一轮，
+        status=7（要求二次区间校验）即命中，status=1 未命中。
+        小于 PROBE_MIN_SIZE 时服务端命中会直接建文件（status=2），故拒绝。
+        """
+        if int(size) < PROBE_MIN_SIZE:
+            raise ValueError(f"probe_sha1 仅支持 >= {PROBE_MIN_SIZE} 字节的文件（更小的文件命中时 115 会直接建文件）: {size}")
+        res = self._call_cookie(
+            "rapid_probe",
+            lambda c: c.rapid_upload_round,
+            filename="probe",
+            sha1=sha1,
+            filesize=int(size),
+            idempotent=False,
+        )
+        status = int(res.get("status") or 0)
+        if status not in (1, 7):
+            raise BatchError(f"秒传探测返回意外状态 status={status} file_id={res.get('file_id') or ''} {res.get('statusmsg') or ''}")
+        return {"sha1": str(sha1).strip().upper(), "size": int(size), "exists": status == 7}
 
     def rapid_upload(
         self,

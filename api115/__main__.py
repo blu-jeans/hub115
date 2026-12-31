@@ -6,6 +6,7 @@ api115 内置命令行工具（python -m api115 <子命令>）。
   login   扫码登录获取工作 Cookie / 续登母 Cookie
   whoami  只读核验工作 Cookie、母 Cookie 与本地 OpenAPI 令牌状态（加 --mint-open 可顺带签发/续期）
   ls      列举指定 115 目录直接子项（支持 CID / 115 网页链接 / 115:///路径 / /路径）
+  probe   按 SHA1+大小探测 115 全站能否秒传（不写入网盘）
   tree    平铺导出整棵 115 目录树，可选保存为 .json.gz 快照
   mkdir   幂等创建多级 115 目录并打印叶子 CID
   undo    根据 ops_115_<run_id>.jsonl 逆向无损回滚
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -30,6 +32,7 @@ from .auth import (
     parse_cookie_meta,
     read_open_token_file,
 )
+from .client import PROBE_MIN_SIZE
 from .life import IGNORE_BEHAVIOR_TYPES
 from .login import main as login_main
 from .ratelimit import HARD_MAX_RATE, P115AccountLock
@@ -174,6 +177,43 @@ def _cmd_ls(args) -> int:
                     sz = "-" if it["is_dir"] else _fmt_size(it["size"])
                     sha = it["sha1"][:8] if it["sha1"] else "-"
                     print(f"  {tag}  id={it['id']:<20}  {sz:>9}  sha1={sha:<8}  {it['name']}")
+            return 0
+        finally:
+            gate.close()
+
+
+def _parse_probe_item(raw: str) -> tuple[str, int]:
+    sha1, _, size = str(raw).strip().partition(":")
+    if not re.fullmatch(r"[0-9A-Fa-f]{40}", sha1) or not size.isdigit():
+        raise ValueError(f"探测项格式应为 SHA1:字节数，得到 {raw!r}")
+    return sha1.upper(), int(size)
+
+
+def _cmd_probe(args) -> int:
+    items = [_parse_probe_item(x) for x in args.items]
+    uid_hint = _peek_cookie_uid(args.cookie)
+    with P115AccountLock(uid_hint, enabled=not args.no_lock):
+        api, gate = create_client(
+            cookie_path=args.cookie,
+            auth_cookie_path=args.auth_cookie,
+            open_token_path=args.open_token,
+            open_app_id=args.open_app_id,
+            cookie_only=True,
+            rate=args.rate,
+            call_log_path=args.call_log,
+            logger=lambda msg: print(msg, file=sys.stderr),
+        )
+        try:
+            for sha1, size in items:
+                if size < PROBE_MIN_SIZE:
+                    res = {"sha1": sha1, "size": size, "exists": None}
+                else:
+                    res = api.probe_sha1(sha1, size)
+                if args.json:
+                    print(json.dumps(res), flush=True)
+                else:
+                    tag = {True: "可秒传", False: "未命中", None: "跳过(<1MiB)"}[res["exists"]]
+                    print(f"{tag}  {sha1}:{size}", flush=True)
             return 0
         finally:
             gate.close()
@@ -330,6 +370,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ls.add_argument("--json", action="store_true", help="以 JSON 输出")
     _add_conn_args(p_ls)
     p_ls.set_defaults(func=_cmd_ls)
+
+    p_probe = sub.add_parser("probe", help="按 SHA1+大小探测 115 全站能否秒传（不写入网盘）")
+    p_probe.add_argument("items", nargs="+", metavar="SHA1:SIZE", help="40 位 SHA-1 与字节数，可给多个")
+    p_probe.add_argument("--json", action="store_true", help="每项输出一行 JSON")
+    _add_conn_args(p_probe)
+    p_probe.set_defaults(func=_cmd_probe)
 
     p_tree = sub.add_parser("tree", help="平铺导出整棵目录树（可选保存 .json.gz 快照）")
     p_tree.add_argument("target", help="CID / 115 链接 / 115:///路径 / /路径")
