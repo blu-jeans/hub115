@@ -2977,6 +2977,55 @@
         pollTimer: null,
     };
 
+    // 离线元数据库（MetaDB v2）更新提示状态（与 tidy.js 共享）
+    const MDB_UPD = {
+        data: null,
+        checking: false,
+    };
+
+    function syncMetadbUpdateDots() {
+        const d = MDB_UPD.data;
+        const has = !!(d && d.has_update);
+        const navDot = $("#settingsNavDot");
+        if (navDot) {
+            navDot.classList.toggle("show", has);
+            navDot.title = has ? (d.update_summary || "发现新版离线元数据库") : "";
+        }
+        const tabDot = $("#tidyTabDot");
+        if (tabDot) {
+            tabDot.style.display = has ? "" : "none";
+            tabDot.title = has ? (d.update_summary || "发现新版离线元数据库") : "";
+        }
+    }
+
+    function applyMetadbUpdData(d) {
+        if (!d || typeof d !== "object") return;
+        MDB_UPD.data = d;
+        syncMetadbUpdateDots();
+        if (VUP.open) renderVerPopover();
+    }
+
+    async function fetchMetadbUpdateStatus(mode) {
+        if (MDB_UPD.checking && mode !== "local") return MDB_UPD.data;
+        const q = mode === "local" ? "?local_only=1" : (mode === "force" ? "?force=1" : "");
+        if (mode !== "local") MDB_UPD.checking = true;
+        try {
+            const d = await api("/api/tidy/metadb/check-update" + q);
+            applyMetadbUpdData(d);
+            return d;
+        } catch (_) {
+            return MDB_UPD.data;
+        } finally {
+            if (mode !== "local") MDB_UPD.checking = false;
+        }
+    }
+
+    window.HubMetaUpd = {
+        get: () => MDB_UPD.data,
+        set: applyMetadbUpdData,
+        refresh: fetchMetadbUpdateStatus,
+    };
+
     function showRunningVersion(ver) {
         const d = VUP.data;
         const el = $("#brandVerText");
@@ -3163,12 +3212,19 @@
         const d = VUP.data;
         const locked = !!(VUP.checking || VUP.inFlight || VUP.busyOp || VUP.restarting || (d && d.updating));
         const keep = [".vp-notes", ".vp-rb-list"].map((s) => { const el = $(s, pop); return el ? el.scrollTop : 0; });
+        const mdbUpdHtml = (MDB_UPD.data && MDB_UPD.data.has_update)
+            ? `<div class="vp-mdb-row">
+                <span class="vp-mdb-row-l"><span class="dot"></span><span>离线元数据库有更新${MDB_UPD.data.release_tag ? " (" + esc(MDB_UPD.data.release_tag) + ")" : ""}</span></span>
+                <button type="button" class="vp-mdb-row-btn" id="vpGotoMdbUpdBtn">前往更新 →</button>
+            </div>`
+            : "";
         pop.innerHTML = `
             <div class="vp-head">
                 <span class="vp-head-t">当前版本</span>
                 <button type="button" class="icon-btn vp-ref-btn ${VUP.checking ? "spinning" : ""}" id="vpRefreshBtn" title="立即检查最新版本" ${locked ? "disabled" : ""}>${ic("refresh")}</button>
             </div>
             <div class="vp-body">${verBodyHtml(d)}</div>
+            ${mdbUpdHtml}
             <div class="vp-foot ${VUP.rollbackOpen ? "open" : ""}">
                 <button type="button" class="vp-rb-toggle" id="vpRollbackToggle">
                     <span class="vp-rb-tl">${ic("history")}<span>版本回退</span></span>
@@ -3492,6 +3548,7 @@
                 if (it && it.backup_id) doSystemRollback(it.backup_tag, it.backup_id);
             }
             else if (b.id === "vpRestartBtn") doSystemRestart();
+            else if (b.id === "vpGotoMdbUpdBtn") { closeVerPopover(); go("settings/tidy"); }
             else if (b.id === "vpCopyDockerBtn") copyText(DOCKER_UPGRADE_CMD).then((ok) => toast(ok ? "已复制 Docker 升级命令" : "复制失败，请手动选择命令复制", ok ? "ok" : "err"));
             else if (b.dataset.vprbTag) doSystemRollback(b.dataset.vprbTag, b.dataset.vprbBk || "");
         });
@@ -3512,6 +3569,7 @@
     connectSSE();
     heartbeat();
     setTimeout(() => fetchVersionStatus("check"), 800);
+    setTimeout(() => fetchMetadbUpdateStatus("check"), 1600);
     const initHash = location.hash.slice(1).trim();
     let initSaved = "";
     if (!initHash) {

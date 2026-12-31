@@ -1161,7 +1161,7 @@ class NativeOpenClient:
         return self.request_open("/open/upload/init", method="POST", data=dict(payload))
 
     def upload_makedirs_open(self, path: str, *, pid: int | str = 0) -> dict[str, Any]:
-        """通过官方 OpenAPI upload/init 单次创建多级相对目录并返回叶子 cid。"""
+        """通过官方 OpenAPI upload/init 单次创建多级相对目录并返回叶子 cid（注意：115 遇同名中间目录会自动重命名追加 (1)/(2)，非幂等）。"""
         clean_path = "/".join(p.strip() for p in str(path or "").replace("\\", "/").split("/") if p.strip())
         if not clean_path:
             raise ValueError("upload_makedirs_open 需要非空相对路径")

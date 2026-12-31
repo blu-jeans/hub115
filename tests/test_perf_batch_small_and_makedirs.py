@@ -73,35 +73,41 @@ class OpenUploadMakedirsTests(unittest.TestCase):
         api.batch_ops = mock.MagicMock()
         api._call_open = mock.MagicMock(return_value={"state": True, "cid": "777888"})
 
-        # 1) 深度 >= 2 且 OpenAPI 可用 -> 1 次 upload_makedirs_open 完成并缓存
+        # 1) 深度 >= 2 且有 Cookie 通道 -> 走严格幂等的 batch_ops.ensure_dir (fs_makedirs_app)，绝不走非幂等的 upload_makedirs_open
+        api.batch_ops.ensure_dir.return_value = 666555
         cid = api.ensure_dir("A/B/C", pid="10")
-        self.assertEqual(cid, "777888")
-        self.assertEqual(api.dir_cache[("10", "A/B/C")], "777888")
-        api.batch_ops.ensure_dir.assert_not_called()
+        self.assertEqual(cid, "666555")
+        self.assertEqual(api.dir_cache[("10", "A/B/C")], "666555")
+        api.batch_ops.ensure_dir.assert_called_once_with("A/B/C", pid=10)
+        api._call_open.assert_not_called()
         # 缓存命中 0 次请求
-        self.assertEqual(api.ensure_dir("A/B/C", pid="10"), "777888")
-        self.assertEqual(api._call_open.call_count, 1)
+        self.assertEqual(api.ensure_dir("A/B/C", pid="10"), "666555")
+        self.assertEqual(api.batch_ops.ensure_dir.call_count, 1)
 
-        # 2) upload_makedirs 严格拒绝 cid == pid
+        # 2) upload_makedirs 仍严格拒绝 cid == pid
         api._call_open.return_value = {"state": True, "data": {"target": "U_1_10"}}
         with self.assertRaises(BatchError):
             api.upload_makedirs("Bad/Child", pid="10")
         self.assertNotIn(("10", "Bad/Child"), api.dir_cache)
 
-        # 3) OpenAPI 多级失败且有 Cookie -> 自动回退 batch_ops.ensure_dir
-        api._call_open.side_effect = BatchError("open makedirs error")
-        api.batch_ops.ensure_dir.return_value = 666555
+        # 3) Cookie 多级失败且 OpenAPI 可用 -> 自动回退逐级幂等 _mkdir_single_open 并缓存每一层前缀
+        api.batch_ops.ensure_dir.side_effect = BatchError("cookie makedirs error")
+        api._mkdir_single_open = mock.MagicMock(side_effect=[("201", True), ("202", True)])
         cid2 = api.ensure_dir("X/Y", pid="10")
-        self.assertEqual(cid2, "666555")
-        api.batch_ops.ensure_dir.assert_called_once_with("X/Y", pid=10)
+        self.assertEqual(cid2, "202")
+        self.assertEqual(api.dir_cache[("10", "X")], "201")
+        self.assertEqual(api.dir_cache[("10", "X/Y")], "202")
 
-        # 4) 仅 OpenAPI（cookie_client 存在但 cookies_str 为空，贴近真实构造）-> 自动回退逐级 _mkdir_single_open
+        # 4) 仅 OpenAPI（cookie_client 存在但 cookies_str 为空）-> 逐级 _mkdir_single_open 且复用已缓存中间目录
         api.cookie_client = NativeCookieClient("")
-        api._mkdir_single_open = mock.MagicMock(side_effect=[("101", True), ("102", True)])
+        api._mkdir_single_open = mock.MagicMock(side_effect=[("101", True), ("102", True), ("103", True)])
         cid3 = api.ensure_dir("M/N", pid="10")
-        self.assertEqual(cid3, "102")
+        cid4 = api.ensure_dir("M/P", pid="10")
+        self.assertEqual((cid3, cid4), ("102", "103"))
         self.assertEqual(api.dir_cache[("10", "M")], "101")
         self.assertEqual(api.dir_cache[("10", "M/N")], "102")
+        self.assertEqual(api.dir_cache[("10", "M/P")], "103")
+        self.assertEqual(api._mkdir_single_open.call_count, 3)
 
 
 class BatchSmallFileUrlsTests(unittest.TestCase):

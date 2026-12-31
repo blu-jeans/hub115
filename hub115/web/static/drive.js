@@ -899,7 +899,7 @@
         $("#drvGdNav").style.display = gd ? "" : "none";
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
         const gt = $("#drvGlobalTools");
-        if (gt) gt.style.display = gd ? "" : "none";
+        if (gt) gt.style.display = "";
         $("#drvSearchInp").placeholder = (isAny115Now && D.starMode)
             ? "搜索星标文件名…"
             : (mt ? "搜索当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 无结果自动云搜…"));
@@ -1457,9 +1457,38 @@
         const ib = $("#drvInfoToggleBtn");
         if (ib) {
             ib.classList.remove("on");
-            ib.dataset.tipTitle = "详情面板";
-            ib.dataset.tipDesc = "展开右侧文件属性、媒体信息与目录缓存面板";
+            ib.setAttribute("aria-pressed", "false");
+            ib.dataset.tipTitle = "属性栏";
+            ib.dataset.tipDesc = "展开右侧属性栏，查看当前目录或选中文件的属性、大小统计与目录缓存策略";
             ib.dataset.tipNote = "";
+        }
+    }
+
+    function toggleInspectorPanel() {
+        if (D.insOpen) { closeInspector(); return; }
+        pruneHiddenSelection();
+        renderActionState();
+        const effSel = selectedEffectiveItems();
+        if (effSel.length > 1) {
+            D.insOpen = true;
+            $("#drvInspector").classList.add("show");
+            $("#drvShell")?.classList.add("ins-open");
+            const ib = $("#drvInfoToggleBtn");
+            if (ib) {
+                ib.classList.add("on");
+                ib.setAttribute("aria-pressed", "true");
+                ib.dataset.tipTitle = "属性栏（已展开）";
+                ib.dataset.tipDesc = "点击收起右侧属性栏，扩大文件列表区域";
+                ib.dataset.tipNote = "";
+            }
+            renderMultiInspector();
+        } else {
+            const curFallback = isGD()
+                ? (!["__shared_with_me__", "__starred__"].includes(D.src.folderId || "") ? (D.src.folderId || "root") : "")
+                : (isMount() ? (D.src.mountPath || "") : (D.cid !== "0" ? D.cid : ""));
+            const target = D.focusFid || (effSel.length === 1 ? effSel[0].id : curFallback);
+            if (target) scheduleInspect(target, { immediate: true, open: true });
+            else toast("单击或进入任意文件夹即可查看属性与缓存管理", "info");
         }
     }
 
@@ -1504,8 +1533,9 @@
             const ib = $("#drvInfoToggleBtn");
             if (ib) {
                 ib.classList.add("on");
-                ib.dataset.tipTitle = "详情面板（已展开）";
-                ib.dataset.tipDesc = "点击收起右侧属性与详情面板，扩大文件列表区域";
+                ib.setAttribute("aria-pressed", "true");
+                ib.dataset.tipTitle = "属性栏（已展开）";
+                ib.dataset.tipDesc = "点击收起右侧属性栏，扩大文件列表区域";
                 ib.dataset.tipNote = "";
             }
         }
@@ -1816,14 +1846,14 @@
         const tidyBtnHtml = !isP115() && isDir && !info.locked && String(info.id) !== "0"
             ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
                 <button class="btn btn-primary btn-sm btn-block" type="button" id="drvIns115TidyBtn">${ic("wand")}媒体智能整理此目录…</button>
-                <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}修正识别 / 重新整理…</button>
+                <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}单作品修正识别…</button>
                 <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MergeBtn">${ic("merge")}合并入库 &amp; 自动洗版…</button>
                </div>`
             : "";
         const miBtnHtml = !isDir && isMediaProbeable({ is_dir: false, name, ext: fakeIt.ext })
             ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
                 <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MiBtn">${ic("film")}查看官方 MediaInfo 媒体信息</button>
-                ${!isP115() && VID_EXTS.has(fakeIt.ext) ? `<button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}修正识别 / 重新整理…</button>` : ""}
+                ${!isP115() && VID_EXTS.has(fakeIt.ext) ? `<button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}单作品修正识别…</button>` : ""}
                </div>`
             : "";
         $("#drvInsBody").innerHTML = `<div class="drv-ins-card">${rows.join("")}</div>${embyHtml}${tidyBtnHtml}${miBtnHtml}${cacheCardHtml}`;
@@ -1879,40 +1909,43 @@
 
     function renderHeadStat() {
         const el = $("#drvHeadStat");
-        if (!el) return;
-        const selList = selectedEffectiveItems();
-        if (selList.length === 1) {
-            const it = selList[0];
-            if (it.is_dir) {
-                const ds = it.size_ready
-                    ? { size: Number(it.size || 0), file_count: Number(it.file_count || 0), folder_count: Number(it.folder_count || 0), partial: !!it.size_partial }
-                    : D.dirSizes.get(dirSizeKey(it.id));
-                if (ds) {
-                    const pfx = ds.partial ? "+" : "";
-                    el.innerHTML = `已选 1 项，含 <b>${fmtNum(ds.file_count)}${pfx}</b> 个文件，<b>${fmtNum(ds.folder_count)}${pfx}</b> 个文件夹，共 <b>${esc(fmtBytes(ds.size))}${pfx}</b>`;
-                    return;
+        if (el) {
+            const selList = selectedEffectiveItems();
+            if (selList.length === 1) {
+                const it = selList[0];
+                if (it.is_dir) {
+                    const ds = it.size_ready
+                        ? { size: Number(it.size || 0), file_count: Number(it.file_count || 0), folder_count: Number(it.folder_count || 0), partial: !!it.size_partial }
+                        : D.dirSizes.get(dirSizeKey(it.id));
+                    if (ds) {
+                        const pfx = ds.partial ? "+" : "";
+                        el.innerHTML = `已选 1 项，含 <b>${fmtNum(ds.file_count)}${pfx}</b> 个文件，<b>${fmtNum(ds.folder_count)}${pfx}</b> 个文件夹，共 <b>${esc(fmtBytes(ds.size))}${pfx}</b>`;
+                    } else if (isMount() && String(D.src.mountKind || "").toLowerCase() !== "local") {
+                        el.innerHTML = `已选 1 个文件夹`;
+                    } else {
+                        el.innerHTML = `已选 1 个文件夹（统计中…）`;
+                    }
+                } else {
+                    el.innerHTML = `已选 1 个文件，共 <b>${esc(fmtBytes(it.size))}</b>`;
                 }
-                if (isMount() && String(D.src.mountKind || "").toLowerCase() !== "local") {
-                    el.innerHTML = `已选 1 个文件夹`;
-                    return;
+            } else if (selList.length > 1) {
+                const dn = selList.filter((x) => x.is_dir).length;
+                el.innerHTML = `已选 <b>${selList.length}</b> 项（${dn} 文件夹，${selList.length - dn} 文件）`;
+            } else {
+                const rows = visibleItems();
+                if (!rows.length) {
+                    el.textContent = "";
+                } else {
+                    const dn = rows.filter((x) => x.is_dir).length;
+                    el.textContent = hasExpandedRows()
+                        ? `展开显示 ${dn} 个文件夹，${rows.length - dn} 个文件`
+                        : `本页 ${dn} 个文件夹，${rows.length - dn} 个文件`;
                 }
-                el.innerHTML = `已选 1 个文件夹（统计中…）`;
-                return;
             }
-            el.innerHTML = `已选 1 个文件，共 <b>${esc(fmtBytes(it.size))}</b>`;
-            return;
         }
-        if (selList.length > 1) {
-            const dn = selList.filter((x) => x.is_dir).length;
-            el.innerHTML = `已选 <b>${selList.length}</b> 项（${dn} 文件夹，${selList.length - dn} 文件）`;
-            return;
-        }
-        const rows = visibleItems();
-        if (!rows.length) { el.textContent = ""; return; }
-        const dn = rows.filter((x) => x.is_dir).length;
-        el.textContent = hasExpandedRows()
-            ? `展开显示 ${dn} 个文件夹，${rows.length - dn} 个文件`
-            : `本页 ${dn} 个文件夹，${rows.length - dn} 个文件`;
+        // 同步刷新底部 Directory Opus 风格统计栏（展开 / 收起 / 勾选 / 筛选均实时联动）
+        if (isMainScroll()) renderMainScrollStatus();
+        else renderMainPageTotalStat();
     }
 
     // ============================================================ 目录 / 搜索统一拉取（115 & GD）
@@ -2248,6 +2281,11 @@
         const curKeyId = isGD() ? (D.src.folderId || "root") : (isP115() ? (D.src.p115Cid || "0") : (isMount() ? (D.src.mountPath || "") : D.cid));
         const memK = (!isMount() && !isVirtualList(D) && !D.localFilter && (!isGD() || !D.src.pageToken)) ? pageMemKey(curProvKey(), curKeyId) : "";
         if (!memK || D.items.length > PAGE_MEM_SINGLE_CAP) return;
+        // 后台预热 / 局部对账进行中或目录仍标脏时严禁写入内存快照，防止切出再切回命中旧数据跳过网络校验
+        if (D.treeWarming || D.treeReconciling || D.treeDirty) {
+            dropPageMem(curProvKey(), curKeyId);
+            return;
+        }
         const isPermOrSq = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
         putPageMem(memK, {
             ts: D.fetchedAt || Date.now(),
@@ -2487,6 +2525,7 @@
             }
             invalidateItemIndex();
             pruneHiddenSelection();
+            syncActiveTabMeta();
             renderBanners();
             renderTable();
             if (anchor && D.vlist) D.vlist.restoreAnchor(anchor);
@@ -2495,6 +2534,16 @@
             renderPager();
             renderActionState();
             saveMainCacheSnapshot();
+            const isCleanSnap = !D.treeWarming && !D.treeReconciling && !D.treeDirty;
+            const isPermOrSqNow = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
+            const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
+            if (isCleanSnap && (isPermOrSqNow || longTtlNow) && !isVirtualList(D) && (isGD() ? (!D.src.pageToken && D.order === "file_name" && D.asc) : (D.page === 1 && D.order === "file_name" && D.asc))) {
+                savePermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid, {
+                    path: D.path, total: D.total, items: D.items.slice(0, 200), scope: D.scope,
+                    treeCached: D.treeCached, sqliteIndex: D.sqliteIndex, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
+                    expiresAt: (!isPermOrSqNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
+                });
+            }
             if (D.win.origin === "local" && D.win.hasMore) {
                 startMainLocalFill();
             }
@@ -2830,12 +2879,16 @@
                 : (isMount() || Boolean(data.sqlite_index || data.tree_cached));
             if (scrollOn && opts.silent && !data.scanning && !D.starMode && incomingIsLocal && prevCid === curKeyId && prevLoadedCount > reqLim) {
                 D.treeCached = !!data.tree_cached;
+                D.treeWarming = !!data.tree_warming;
+                D.treeDirty = !!data.tree_dirty;
+                D.treeReconciling = !!data.tree_reconciling;
                 D.sqliteIndex = !!data.sqlite_index;
                 D.cacheRev = nextRev;
                 D.cachePolicy = data.cache_policy || D.cachePolicy;
                 D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                 D.win.dirty = false;
                 rebuildMainFromLocal({ anchor: prevScrollAnchor, scrollTop: prevWrapTop, targetDepth: prevLoadedCount });
+                scheduleWarmBackfill();
                 return;
             }
 
@@ -2927,9 +2980,10 @@
             invalidateItemIndex();
             D.fetchedAt = Date.now();
             const isPermOrSq = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
+            const isCleanTreeState = !D.treeWarming && !D.treeReconciling && !D.treeDirty;
             if (memK) saveMainCacheSnapshot();
             const longTtl = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
-            const readyToPersistSnap = (!D.treeWarming && !D.treeReconciling) || D.treeCached || D.sqliteIndex;
+            const readyToPersistSnap = isCleanTreeState && (D.treeCached || D.sqliteIndex || isPermOrSq || longTtl);
             if (readyToPersistSnap && (isPermOrSq || longTtl) && !isVirtualList(D) && (isGD() ? (!D.src.pageToken && D.order === "file_name" && D.asc) : (D.page === 1 && D.order === "file_name" && D.asc))) {
                 savePermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid, {
                     path: D.path, total: D.total, items: D.items.slice(0, 200), scope: D.scope,
@@ -3210,8 +3264,9 @@
         const isPerm = !!(D.cachePolicy && D.cachePolicy.is_permanent);
         const onlyReconciling = !wasWarming && (D.treeReconciling || D.treeDirty);
         const maxTries = onlyReconciling ? 25 : (isPerm ? 96 : 16);
-        const stepMs = onlyReconciling ? 2000 : (isPerm ? 2500 : 1800);
+        const stepMs = onlyReconciling ? 1600 : (isPerm ? 2500 : 1800);
         let tries = 0;
+        let lastSeenRev = startRev;
         const poll115 = async () => {
             tries++;
             if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.starMode || D.cid !== snapCid || D.page !== snapPage || D.order !== snapOrd || D.asc !== snapAsc) return;
@@ -3224,7 +3279,9 @@
                 const data = await r.json().catch(() => ({}));
                 if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.starMode || D.cid !== snapCid || D.page !== snapPage || D.order !== snapOrd || D.asc !== snapAsc) return;
                 const stillBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
-                const revChanged = !!(data.cache_rev && data.cache_rev !== startRev);
+                const nextRevStr = String(data.cache_rev || "");
+                const revChanged = !!(nextRevStr && nextRevStr !== lastSeenRev);
+                if (nextRevStr) lastSeenRev = nextRevStr;
                 if (data.tree_cached && (!stillBusy || revChanged)) {
                     const freshItems = Array.isArray(data.items) ? data.items : [];
                     // 首次预热完成且新排序会打乱当前屏幕行序（例如按大小排序时文件夹从 0 变为真实递归大小）：
@@ -3265,7 +3322,7 @@
                         D.treeOversized = false;
                         D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                         D.cacheExpiresAt = Number(data.cache_expires_at || 0);
-                        rebuildMainFromLocal();
+                        await rebuildMainFromLocal();
                         if (!stillBusy) {
                             if (D.expanded.size > 0) syncExpandAfterFetch(false);
                             return;
@@ -3286,13 +3343,14 @@
                         const mk = pageMemKey(curProvKey(), snapCid);
                         if (mk) saveMainCacheSnapshot();
                         const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
-                        if ((isPermNow || longTtlNow) && D.page === 1 && D.order === "file_name" && D.asc) {
+                        if (!stillBusy && (isPermNow || longTtlNow) && D.page === 1 && D.order === "file_name" && D.asc) {
                             savePermSnap(curProvKey(), snapCid, {
                                 path: D.path, total: D.total, items: D.items.slice(0, 200), scope: D.scope,
                                 treeCached: true, sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
                                 expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
                             });
                         }
+                        renderBanners();
                         renderTable();
                         renderHeadStat();
                         renderPager();
@@ -3309,11 +3367,12 @@
                     D.treeReconciling = false;
                     D.treeDirty = false;
                     D.cacheRev = String(data.cache_rev || D.cacheRev || "");
+                    renderBanners();
                     renderPager();
                 }
             } catch (_) {}
         };
-        D.warmTimer = setTimeout(poll115, onlyReconciling ? 2200 : 1800);
+        D.warmTimer = setTimeout(poll115, onlyReconciling ? 1400 : 1800);
     }
 
     function renderSkeleton() {
@@ -4991,30 +5050,146 @@
         }
     }
 
+    function knownItemBytes(it) {
+        if (!it) return { known: false, bytes: 0, partial: false };
+        if (!it.is_dir) return { known: true, bytes: Number(it.size || 0), partial: false };
+        if (it.size_ready) return { known: true, bytes: Number(it.size || 0), partial: !!it.size_partial };
+        const ds = D.dirSizes.get(dirSizeKey(it.id));
+        if (ds) return { known: true, bytes: Number(ds.size || 0), partial: !!ds.partial };
+        return { known: false, bytes: 0, partial: false };
+    }
+
+    // 计算 Directory Opus 风格底部统计：已选/总文件夹、已选/总文件、已选/总大小（展开与多选均严格去重不重复累加）
+    function computeMainOpusStat() {
+        const tRows = treeRows();
+        const kwOn = Boolean(!D.searchMode && D.localFilter && D.localFilter.trim());
+        const selItems = selectedEffectiveItems();
+        const selSet = new Set(selItems.map((x) => x && x.id).filter(Boolean));
+
+        let totDirs = 0, totFiles = 0, selDirs = 0, selFiles = 0;
+        let totBytes = 0, totPartial = false, anyKnownSize = false;
+        // 若展开目录处于加载中或子项被截断（无过滤词时），优先按目录已知递归大小计入并跳过其残缺子行
+        const countedOpenAnc = new Set();
+
+        for (let i = 0; i < tRows.length; i++) {
+            const r = tRows[i];
+            if (!r || !r.it) continue;
+            const it = r.it;
+            const isSel = selSet.has(it.id);
+            if (it.is_dir) {
+                totDirs++;
+                if (isSel) selDirs++;
+            } else {
+                totFiles++;
+                if (isSel) selFiles++;
+            }
+
+            const coveredByOpen = Array.isArray(it._relNodes) && it._relNodes.some((n) => n && countedOpenAnc.has(n.cid));
+            if (coveredByOpen) continue;
+
+            if (!it.is_dir) {
+                totBytes += Number(it.size || 0);
+                anyKnownSize = true;
+            } else if (!r.open) {
+                const kb = knownItemBytes(it);
+                if (kb.known) {
+                    totBytes += kb.bytes;
+                    anyKnownSize = true;
+                    if (kb.partial) totPartial = true;
+                } else {
+                    totPartial = true;
+                }
+            } else if (!kwOn) {
+                const ch = D.expKids.get(it.id);
+                const kids = (ch && Array.isArray(ch.items)) ? ch.items : [];
+                const incomplete = !ch || ch.loading || !!ch.error || !!ch.hasMore || Number(ch.count || 0) > kids.length;
+                if (incomplete) {
+                    const kb = knownItemBytes(it);
+                    if (kb.known) {
+                        totBytes += kb.bytes;
+                        anyKnownSize = true;
+                        if (kb.partial) totPartial = true;
+                        countedOpenAnc.add(it.id);
+                    } else {
+                        totPartial = true;
+                    }
+                }
+            }
+        }
+
+        // 计算已选大小：若某项的祖先文件夹同样被选中且已知递归大小，跳过子项避免重复累加
+        const knownSelDirIds = new Set();
+        for (const it of selItems) {
+            if (it && it.is_dir && knownItemBytes(it).known) knownSelDirIds.add(it.id);
+        }
+        let selBytes = 0, selPartial = false, anySelSize = false;
+        for (const it of selItems) {
+            if (!it) continue;
+            if (Array.isArray(it._relNodes) && it._relNodes.some((n) => n && knownSelDirIds.has(n.cid))) continue;
+            const kb = knownItemBytes(it);
+            if (kb.known) {
+                selBytes += kb.bytes;
+                anySelSize = true;
+                if (kb.partial) selPartial = true;
+            } else if (it.is_dir) {
+                selPartial = true;
+            }
+        }
+
+        return {
+            totDirs, totFiles, selDirs, selFiles,
+            totBytes, totPartial, anyKnownSize,
+            selBytes, selPartial, anySelSize,
+            hasExpanded: hasExpandedRows(),
+        };
+    }
+
+    function buildOpusStatHtml(st, extraMoreTxt) {
+        const dSelCls = st.selDirs > 0 ? "vs-st-sel" : "";
+        const fSelCls = st.selFiles > 0 ? "vs-st-sel" : "";
+        const sSelCls = st.selBytes > 0 ? "vs-st-sel" : "";
+        let html = `<span class="vs-opus-stat">`
+            + `<span class="vs-st-seg" title="已选文件夹 / 当前显示文件夹"><span class="vs-st-ic dir">${ic("folder")}</span><b class="${dSelCls}">${fmtNum(st.selDirs)}</b><span class="vs-st-sl">/</span><b>${fmtNum(st.totDirs)}</b></span>`
+            + `<span class="vs-st-seg" title="已选文件 / 当前显示文件"><span class="vs-st-ic file">${ic("file")}</span><b class="${fSelCls}">${fmtNum(st.selFiles)}</b><span class="vs-st-sl">/</span><b>${fmtNum(st.totFiles)}</b></span>`;
+        if (st.anyKnownSize || st.anySelSize || st.totFiles > 0) {
+            const selTxt = fmtBytes(st.selBytes) + (st.selPartial && st.selBytes > 0 ? "+" : "");
+            const totTxt = fmtBytes(st.totBytes) + (st.totPartial && st.totBytes > 0 ? "+" : "");
+            html += `<span class="vs-st-sep" aria-hidden="true"></span>`
+                + `<span class="vs-st-seg vs-st-sz" title="已选大小 / 当前显示总大小"><b class="${sSelCls}">${esc(selTxt)}</b><span class="vs-st-sl">/</span><b>${esc(totTxt)}</b></span>`;
+        }
+        if (extraMoreTxt) {
+            html += `<span class="vs-st-sep" aria-hidden="true"></span><span class="vs-st-more">${extraMoreTxt}</span>`;
+        }
+        html += `</span>`;
+        return html;
+    }
+
+    function renderMainPageTotalStat() {
+        const totEl = $("#drvTotalText");
+        if (!totEl) return;
+        const st = computeMainOpusStat();
+        const extra = (!st.hasExpanded && Number(D.total || 0) > D.items.length)
+            ? `共 <b>${fmtNum(D.total)}</b> 项`
+            : (isGD() && !D.treeCached && D.src.nextPageToken ? `第 ${D.src.tokenStack.length + 1} 页` : "");
+        totEl.innerHTML = buildOpusStatHtml(st, extra);
+    }
+
     function renderMainScrollStatus() {
         const el = $("#drvScrollStatus");
         if (!el) return;
+        const w = D.win;
+        if (isFilterOn(D) && D.filterMeta && D.filterMeta.scanning) {
+            const dirs = Number((D.filterMeta.scan && D.filterMeta.scan.dirs) || 0);
+            el.innerHTML = `<span>正在扫描子目录…（已扫描 <b>${fmtNum(dirs)}</b> 个文件夹）</span>`;
+            return;
+        }
+        const st = computeMainOpusStat();
         const loaded = D.items.length;
         const tot = Math.max(loaded, Number(D.total || 0));
-        let dirs = 0;
-        for (let i = 0; i < D.items.length; i++) {
-            if (D.items[i] && D.items[i].is_dir) dirs++;
-        }
-        const files = loaded - dirs;
-        const detail = dirs && files ? `文件夹 ${fmtNum(dirs)} · 文件 ${fmtNum(files)}` : (dirs ? `文件夹 ${fmtNum(dirs)}` : (files ? `文件 ${fmtNum(files)}` : ""));
-        const selPart = D.selected.size > 0 ? ` · 已选 <b>${fmtNum(D.selected.size)}</b>` : "";
-        const w = D.win;
-        let mainTxt = "";
-        if (isFilterOn(D) && D.filterMeta && D.filterMeta.scanning) {
-            mainTxt = `正在扫描子目录…（已扫描 <b>${fmtNum((D.filterMeta.scan && D.filterMeta.scan.dirs) || 0)}</b> 个文件夹）`;
-        } else if (!w.hasMore && w.state !== "stale") {
-            mainTxt = `共 <b>${fmtNum(loaded)}</b> 项${detail ? `（${detail}）` : ""}${selPart}`;
-        } else if (isFilterOn(D)) {
-            mainTxt = `共 <b>${fmtNum(loaded)}</b> 个（文件 ${fmtNum(files)} 个）${tot > loaded ? ` / 总计 <b>${fmtNum(tot)}</b>` : ""}${selPart}`;
-        } else if (isGD() && w.origin === "live") {
-            mainTxt = `已加载 <b>${fmtNum(loaded)}</b> 项${detail ? `（${detail}）` : ""}${selPart}`;
-        } else {
-            mainTxt = `已加载 <b>${fmtNum(loaded)}</b> / <b>${fmtNum(tot)}</b> 项${detail ? `（${detail}）` : ""}${selPart}`;
+        let extra = "";
+        if (w.hasMore && !st.hasExpanded) {
+            if (isGD() && w.origin === "live") extra = `已载 <b>${fmtNum(loaded)}</b> 项`;
+            else if (tot > loaded) extra = `已载 <b>${fmtNum(loaded)}</b>/<b>${fmtNum(tot)}</b>`;
         }
         let tailHtml = "";
         if (w.state === "loading") {
@@ -5028,7 +5203,7 @@
         } else if (w.hasMore && w.origin === "live") {
             tailHtml = `<span class="vs-st-hint">，滚动加载更多</span>`;
         }
-        el.innerHTML = `<span>${mainTxt}</span>${tailHtml}`;
+        el.innerHTML = buildOpusStatHtml(st, extra) + tailHtml;
     }
 
     function renderPager() {
@@ -5052,11 +5227,9 @@
         else if (drvPs) drvPs.value = String(D.limit);
         if (isGD()) {
             const pNum = D.src.tokenStack.length + 1;
-            $("#drvTotalText").textContent = D.treeCached
-                ? `共 ${fmtNum(D.total)} 项 · 第 ${pNum} 页`
-                : `本页 ${fmtNum(D.items.length)} 项 · 第 ${pNum} 页${D.src.nextPageToken ? "（还有更多）" : ""}`;
             const hasPrev = D.src.tokenStack.length > 0;
             const hasNext = !!D.src.nextPageToken;
+            renderMainPageTotalStat();
             $("#drvPages").innerHTML = `
                 <button class="lk-pg-btn nav" type="button" data-gdpg="prev" ${hasPrev ? "" : "disabled"}>上一页</button>
                 <button class="lk-pg-btn on" type="button" disabled>${pNum}</button>
@@ -5064,7 +5237,7 @@
             return;
         }
         const totalPages = Math.max(1, Math.ceil(D.total / D.limit));
-        $("#drvTotalText").textContent = `共 ${fmtNum(D.total)} 项`;
+        renderMainPageTotalStat();
         if (H.renderPager) {
             H.renderPager($("#drvPages"), D.page, totalPages, "data-pg", "drvGoInp");
         }
@@ -6436,9 +6609,9 @@
             },
         },
         {
-            id: "reidentify", label: "修正识别 / 重新整理…", icon: "edit", key: "", group: "org", bar: false, more: true, provs: ["115"],
+            id: "reidentify", label: "单作品修正识别…", icon: "edit", key: "", group: "org", bar: false, more: true, provs: ["115"],
             enabled: (c) => !c.cooldown && c.n === 1 && !c.anyLocked && (c.dirs.length === 1 || (c.files.length === 1 && VID_EXTS.has(String(c.files[0].ext || "").toLowerCase()))),
-            tip: (c) => (c.anyLocked ? "受保护的 Emby 映射根目录不可修正" : "针对错刮文件夹或单个视频：支持粘贴 TMDB/IMDb 链接或搜索点选，一键修正命名与分类归位"),
+            tip: (c) => (c.anyLocked ? "受保护的 Emby 映射根目录不可修正" : "仅针对单个错刮电影/剧集文件夹或单个视频：支持粘贴 TMDB/IMDb 链接或搜索点选，一键修正命名与分类归位"),
             run: (c) => {
                 if (window.HubReidentify) window.HubReidentify.open({ fid: c.items[0].id });
             },
@@ -6452,7 +6625,7 @@
             },
         },
         {
-            id: "info", label: "详情", icon: "info", key: "I", group: "view", bar: true, provs: ["115", "p115", "gd", "mount", "mount_ro"],
+            id: "info", label: "属性详情", icon: "info", key: "I", group: "view", bar: false, provs: ["115", "p115", "gd", "mount", "mount_ro"],
             enabled: (c) => c.n === 1,
             run: (c) => {
                 const it = c.items[0];
@@ -8586,7 +8759,7 @@
         else if (k === "F5" && ctx.n > 0) runIf("copy");
         else if (k === "F6" && ctx.n > 0) runIf("move");
         else if (k === "Delete") runIf("delete");
-        else if (k === "i" || k === "I") runIf("info");
+        else if (k === "i" || k === "I") { ev.preventDefault(); toggleInspectorPanel(); }
         else if ((k === "s" || k === "S") && !ev.shiftKey) runIf("star");
         else if ((k === "m" || k === "M") && ev.shiftKey) runIf("compare");
         else if (k === "m" || k === "M") runIf("mediainfo");
@@ -8634,25 +8807,27 @@
             tipEl.style.left = `${Math.round(left)}px`;
             tipEl.style.top = `${Math.round(top)}px`;
         };
-        const host = $("#drvTabsBar");
-        if (!host) return;
-        host.addEventListener("pointerover", (ev) => {
-            const btn = ev.target.closest("[data-tip-title]");
-            if (!btn || btn === curTarget) return;
-            if (timer) { clearTimeout(timer); timer = null; }
-            curTarget = btn;
-            timer = setTimeout(() => {
-                timer = null;
-                if (curTarget === btn && document.body.contains(btn)) renderAndPos(btn);
-            }, 150);
-        });
-        host.addEventListener("pointerout", (ev) => {
-            if (!curTarget) return;
-            const rel = ev.relatedTarget;
-            if (rel && curTarget.contains(rel)) return;
-            hide();
-        });
-        host.addEventListener("pointerdown", hide);
+        const hosts = [$("#drvTabsBar"), $("#drvActRow")].filter(Boolean);
+        if (!hosts.length) return;
+        for (const host of hosts) {
+            host.addEventListener("pointerover", (ev) => {
+                const btn = ev.target.closest("[data-tip-title]");
+                if (!btn || btn === curTarget) return;
+                if (timer) { clearTimeout(timer); timer = null; }
+                curTarget = btn;
+                timer = setTimeout(() => {
+                    timer = null;
+                    if (curTarget === btn && document.body.contains(btn)) renderAndPos(btn);
+                }, 150);
+            });
+            host.addEventListener("pointerout", (ev) => {
+                if (!curTarget) return;
+                const rel = ev.relatedTarget;
+                if (rel && curTarget.contains(rel)) return;
+                hide();
+            });
+            host.addEventListener("pointerdown", hide);
+        }
         window.addEventListener("scroll", hide, true);
         window.addEventListener("blur", hide);
     }
@@ -9232,31 +9407,8 @@
             if (b && !b.classList.contains("cur")) enterDir(b.dataset.crumb);
         });
 
-        // 详情面板
-        $("#drvInfoToggleBtn").onclick = () => {
-            if (D.insOpen) { closeInspector(); return; }
-            pruneHiddenSelection();
-            renderActionState();
-            const effSel = selectedEffectiveItems();
-            if (effSel.length > 1) {
-                D.insOpen = true; $("#drvInspector").classList.add("show"); $("#drvShell")?.classList.add("ins-open");
-                const ib = $("#drvInfoToggleBtn");
-                if (ib) {
-                    ib.classList.add("on");
-                    ib.dataset.tipTitle = "详情面板（已展开）";
-                    ib.dataset.tipDesc = "点击收起右侧属性与详情面板，扩大文件列表区域";
-                    ib.dataset.tipNote = "";
-                }
-                renderMultiInspector();
-            } else {
-                const curFallback = isGD()
-                    ? (!["__shared_with_me__", "__starred__"].includes(D.src.folderId || "") ? (D.src.folderId || "root") : "")
-                    : (D.cid !== "0" ? D.cid : "");
-                const target = D.focusFid || (effSel.length === 1 ? effSel[0].id : curFallback);
-                if (target) scheduleInspect(target, { immediate: true, open: true });
-                else toast("单击或进入任意文件夹即可查看属性与缓存管理", "info");
-            }
-        };
+        // 属性栏开关（按钮与快捷键 I 共用）
+        $("#drvInfoToggleBtn").onclick = toggleInspectorPanel;
         $("#drvInsClose").onclick = closeInspector;
         $("#drvInsRefresh").onclick = () => { if (D.insFid) scheduleInspect(D.insFid, { immediate: true, force: true, open: true }); };
         $("#drvInsBody").addEventListener("click", async (ev) => {
@@ -9563,9 +9715,8 @@
             selectableItems().forEach((it) => { if (on) D.selected.add(it.id); else D.selected.delete(it.id); });
             syncRowSelectionUI();
             renderActionState();
-            const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
             if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
-            else if (D.selected.size === 1 && (!isDualNow || D.insOpen)) scheduleInspect(Array.from(D.selected)[0], { open: true });
+            else if (D.selected.size === 1 && D.insOpen) scheduleInspect(Array.from(D.selected)[0], { open: true });
             else if (D.selected.size === 0 && !D.focusFid) closeInspector();
         });
 
@@ -9610,8 +9761,7 @@
                         if (window.getSelection) { try { window.getSelection().removeAllRanges(); } catch (_) {} }
                         syncRowSelectionUI();
                         renderActionState();
-                        const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
-                        if (D.selected.size === 1 && (!isDualNow || D.insOpen)) scheduleInspect(Array.from(D.selected)[0], { open: true });
+                        if (D.selected.size === 1 && D.insOpen) scheduleInspect(Array.from(D.selected)[0], { open: true });
                         else if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
                         else if (D.selected.size === 0) closeInspector();
                         return;
@@ -9622,12 +9772,11 @@
                 D.focusFid = fid;
                 syncRowSelectionUI();
                 renderActionState();
-                const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
                 if (D.selected.size === 1) {
                     const onlyId = Array.from(D.selected)[0];
                     D.focusFid = onlyId;
                     $$("#drvTbody tr.focus").forEach((x) => x.classList.toggle("focus", x.dataset.fid === onlyId));
-                    if (!isDualNow || D.insOpen) scheduleInspect(onlyId, { open: true });
+                    if (D.insOpen) scheduleInspect(onlyId, { open: true });
                 } else if (D.selected.size > 1) {
                     if (D.insOpen) renderMultiInspector();
                 } else { closeInspector(); }
@@ -9678,17 +9827,20 @@
                 D.lastAnchorFid = fid;
                 syncRowSelectionUI();
                 renderActionState();
-                if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
+                if (D.insOpen) {
+                    if (D.selected.size > 1) renderMultiInspector();
+                    else if (D.selected.size === 1) scheduleInspect(Array.from(D.selected)[0], { open: true });
+                    else if (D.focusFid) scheduleInspect(D.focusFid, { open: true });
+                }
                 return;
             }
-            // 普通单击：聚焦该行并点亮顶栏对应按钮
+            // 普通单击：聚焦该行并点亮顶栏对应按钮（不自动弹出属性栏；仅已手动展开时实时跟随）
             D.selected.clear();
             D.focusFid = fid;
             D.lastAnchorFid = fid;
             syncRowSelectionUI();
             renderActionState();
-            const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
-            if (!isDualNow || D.insOpen) scheduleInspect(fid, { open: true });
+            if (D.insOpen) scheduleInspect(fid, { open: true });
         });
         tbody.addEventListener("auxclick", (ev) => {
             if (ev.button !== 1) return;
@@ -9726,9 +9878,8 @@
                     selectableItems().forEach((it) => { if (on) D.selected.add(it.id); else D.selected.delete(it.id); });
                     syncRowSelectionUI();
                     renderActionState();
-                    const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
                     if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
-                    else if (D.selected.size === 1 && (!isDualNow || D.insOpen)) scheduleInspect(Array.from(D.selected)[0], { open: true });
+                    else if (D.selected.size === 1 && D.insOpen) scheduleInspect(Array.from(D.selected)[0], { open: true });
                     else if (D.selected.size === 0 && !D.focusFid) closeInspector();
                 }
             });
@@ -9785,8 +9936,7 @@
                     D.focusFid = fid;
                     syncRowSelectionUI();
                     renderActionState();
-                    const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
-                    if (D.selected.size === 1 && (!isDualNow || D.insOpen)) scheduleInspect(Array.from(D.selected)[0], { open: true });
+                    if (D.selected.size === 1 && D.insOpen) scheduleInspect(Array.from(D.selected)[0], { open: true });
                     else if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
                     else if (D.selected.size === 0) closeInspector();
                     return;
@@ -9840,7 +9990,11 @@
                     D.lastAnchorFid = fid;
                     syncRowSelectionUI();
                     renderActionState();
-                    if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
+                    if (D.insOpen) {
+                        if (D.selected.size > 1) renderMultiInspector();
+                        else if (D.selected.size === 1) scheduleInspect(Array.from(D.selected)[0], { open: true });
+                        else if (D.focusFid) scheduleInspect(D.focusFid, { open: true });
+                    }
                     return;
                 }
                 D.selected.clear();
@@ -9848,8 +10002,7 @@
                 D.lastAnchorFid = fid;
                 syncRowSelectionUI();
                 renderActionState();
-                const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
-                if (!isDualNow || D.insOpen) scheduleInspect(fid, { open: true });
+                if (D.insOpen) scheduleInspect(fid, { open: true });
             });
             gridWrap.addEventListener("dblclick", (ev) => {
                 if (ev.target.closest(".vg-hover-bar, .vg-chk-wrap, .vg-subbar")) return;
@@ -10530,6 +10683,18 @@
         } catch (_) {}
         const driveVisible = !!($("#page-drive") && $("#page-drive").classList.contains("active"));
         const curMatches = curProvKey() === targetProv;
+        // 双栏模式下同步静默刷新对侧窗格（若命中受影响 provider 与目录）
+        const syncDualAfterInvalidate = () => {
+            if (!driveVisible || isAnySubPaneActive()) return;
+            if (!window.HubDual || !window.HubDual.isDual || !window.HubDual.isDual()) return;
+            const dt = window.HubDual.getDualTarget ? window.HubDual.getDualTarget() : null;
+            if (!dt || String(dt.prov || "") !== targetProv) return;
+            const dLoc = normId(dt.cid || "");
+            const dHit = isAll || (!!cidSet && (cidSet.has(dLoc) || (dt.path || []).some((n) => cidSet.has(normId(n.cid)))));
+            if (dHit && typeof window.HubDual.refreshSilent === "function") {
+                window.HubDual.refreshSilent({ force: isTargetMount || !!opts.force, skipMem: true });
+            }
+        };
         if (curMatches) {
             markColumnsStale();
             const subOn = isAnySubPaneActive();
@@ -10546,6 +10711,7 @@
                     D._pendingReload = true;
                     D._pendingForce = !!(isMount() || opts.force);
                 }
+                syncDualAfterInvalidate();
                 return;
             }
             const curLoc = normId(isMount() ? (D.src.mountPath || "") : (isGD() ? (D.src.folderId || "root") : D.cid));
@@ -10560,6 +10726,7 @@
                     // 115 绝不隐式发 force=1 触发整树重扫（后端已原地失效或排队局部对账）；本地挂载可直刷新鲜目录
                     fetchPage({ silent: true, force: isMount() || !!opts.force });
                 }
+                syncDualAfterInvalidate();
                 return;
             }
             // 未命中当前页本身，但命中已展开子文件夹或其后代时：仅清受影响子缓存并无 force 就地重载
@@ -10576,6 +10743,7 @@
                 if (hitExp && !subOn) syncExpandAfterFetch(false);
             }
         }
+        syncDualAfterInvalidate();
     }
 
     function onTransferJobFinished(job) {

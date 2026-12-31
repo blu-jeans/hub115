@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261230tk9">
+    <link rel="stylesheet" href="/static/app.css?v=20261231mdb1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -35,7 +35,7 @@
         <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
         <li data-page="pool"><i data-ic="server"></i><span>账号与缓存</span></li>
         <li data-page="logs"><i data-ic="file"></i><span>系统日志</span></li>
-        <li data-page="settings"><i data-ic="settings"></i><span>系统设置</span></li>
+        <li data-page="settings"><i data-ic="settings"></i><span>系统设置</span><span class="nav-dot" id="settingsNavDot" title="离线元数据库有新版本可用"></span></li>
     </ul>
     <div class="side-foot">
         <button class="side-btn" id="themeBtn"><i data-ic="sun"></i><span>切换主题</span></button>
@@ -374,7 +374,6 @@
                             <button class="dp-opus-btn dp-seg-btn on" type="button" data-dplay="single" data-tip-title="单栏视图" data-tip-desc="以单一文件列表窗口浏览当前目录" data-tip-note="点击可退出双栏对比模式"><i data-ic="pane_single"></i></button>
                             <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="v" data-tip-title="垂直双栏" data-tip-key="Alt+V" data-tip-desc="左右并排显示两个独立文件栏，方便对照与整理" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_v"></i></button>
                             <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="h" data-tip-title="水平双栏" data-tip-key="Alt+H" data-tip-desc="上下分栏显示两个独立文件栏，适合长文件名浏览" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_h"></i></button>
-                            <button class="dp-opus-btn dp-info-btn" id="drvInfoToggleBtn" type="button" data-tip-title="详情面板" data-tip-key="I" data-tip-desc="展开或收起右侧文件属性、媒体信息与目录缓存面板"><i data-ic="pane_info"></i></button>
                         </div>
                         <span class="dp-opus-sep dp-dual-sep" id="dpDualSep" hidden aria-hidden="true"></span>
                         <div class="dp-opus-grp dp-dual-grp" id="dpDualGrp" hidden role="group" aria-label="双栏联动">
@@ -390,8 +389,9 @@
 
                 <div class="drv-act-row" id="drvActRow">
                     <div class="drv-act-bar" id="drvActBar" aria-label="基础操作栏"></div>
-                    <div class="drv-global-tools" id="drvGlobalTools" style="display:none">
+                    <div class="drv-global-tools" id="drvGlobalTools">
                         <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
+                        <button class="drv-ins-toggle" id="drvInfoToggleBtn" type="button" aria-pressed="false" data-tip-title="属性栏" data-tip-key="I" data-tip-desc="展开右侧属性栏，查看当前目录或选中文件的属性、大小统计与目录缓存策略"><i data-ic="info"></i><span>属性栏</span></button>
                     </div>
                 </div>
                 <div class="dp-diff-bar" id="dpDiffBar" hidden></div>
@@ -1038,7 +1038,7 @@
             <div class="seg" id="setTabSeg">
                 <button type="button" class="on" data-stab="play">播放与反代</button>
                 <button type="button" data-stab="sync">STRM 同步</button>
-                <button type="button" data-stab="tidy">媒体整理</button>
+                <button type="button" data-stab="tidy">媒体整理<span class="stab-dot" id="tidyTabDot" style="display:none"></span></button>
                 <button type="button" data-stab="merge">合并入库</button>
                 <button type="button" data-stab="security">账号安全</button>
                 <button type="button" data-stab="transfer">备份迁移</button>
@@ -1360,9 +1360,13 @@
                 <div class="td-mdb-sec">
                     <div class="td-mdb-head">
                         <b><i data-ic="database"></i> 离线元数据源 (MetaDB v2 · 公共库 + 本机叠加层)</b>
-                        <button class="btn btn-ghost btn-xs" type="button" id="setTidyVerifyBtn">完整性体检 (quick_check)</button>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <button class="btn btn-ghost btn-xs" type="button" id="setTidyCheckUpdBtn" title="检查官方 MetaDB v2 公开数据集最新版本"><i data-ic="refresh"></i><span>检查库更新</span></button>
+                            <button class="btn btn-ghost btn-xs" type="button" id="setTidyVerifyBtn">完整性体检 (quick_check)</button>
+                        </div>
                     </div>
                     <div class="td-mdb-summary" id="setTidyMdbSummary">正在读取离线库状态…</div>
+                    <div class="td-mdb-upd" id="setTidyMdbUpd" style="display:none"></div>
 
                     <div class="td-mode-grid" id="setTidyMdbModes">
                         <!-- 模式 1：自有本地库 / v2 目录 -->
@@ -1476,6 +1480,10 @@
                                     <div class="field">
                                         <label>电影入库位置</label>
                                         <select class="input" id="setMgMovieTarget"></select>
+                                    </div>
+                                    <div class="field">
+                                        <label>无 TMDB 电影（豆瓣 NFO）入库位置</label>
+                                        <input class="input mono" id="setMgDoubanMovieTarget" placeholder="填 Emby 映射名或 115 路径（留空自动识别或同上）" autocomplete="off">
                                     </div>
                                     <div class="field full">
                                         <label>电影旧版洗删范围</label>
@@ -2215,7 +2223,7 @@
                 <div><span>多选 / 范围连选</span><kbd>Ctrl / Shift+单击或勾选</kbd></div>
                 <div><span>键盘范围连选</span><kbd>Shift+↑ / ↓</kbd></div>
                 <div><span>新标签页打开文件夹</span><kbd>中键 / Ctrl+单击</kbd></div>
-                <div><span>查看详情属性</span><kbd>I</kbd></div>
+                <div><span>展开 / 收起属性栏</span><kbd>I</kbd></div>
                 <div><span>星标 / 取消星标 (115)</span><kbd>S</kbd></div>
                 <div><span>媒体信息 (MediaInfo)</span><kbd>M</kbd></div>
                 <div><span>加入 / 发起洗版对比</span><kbd>Shift+M</kbd></div>
@@ -3068,16 +3076,18 @@
                         <label class="check"><input type="checkbox" id="tdOptL05">启用 L0.5（文件名+大小 / 唯一大小）零哈希快速匹配</label>
                         <label class="check"><input type="checkbox" id="tdOptSink" checked>整理成功后四层沉淀回写离线库 <span class="hint" id="tdOptSinkHint"></span></label>
                         <label class="check"><input type="checkbox" id="tdOptNfo">对未匹配/待复核单元按需补读云端 NFO（最多 50 个）</label>
+                        <label class="check"><input type="checkbox" id="tdOptMi" checked>对未匹配/待复核单元自动调用 MediaInfo 辅助消歧（结合片长/音轨语种/容器标题，优先复用缓存，单次最多新探 30 个） <span class="hint" id="tdOptMiHint"></span></label>
+                        <label class="check"><input type="checkbox" id="tdOptIncUnm">重新扫描已有 <code>_unmatched</code> 目录（按最新规则重新识别，自动忽略负缓存）</label>
+                        <label class="check"><input type="checkbox" id="tdOptIncRev">重新扫描已有 <code>_review</code> 目录（忽略原猜测标签，按真实文件名重新识别）</label>
                     </div>
                     <details class="td-sub-det" style="margin-top:8px">
-                        <summary>高级选项（排除通配符 / 重试未匹配）</summary>
+                        <summary>高级选项（排除通配符 / 忽略负缓存）</summary>
                         <div class="td-sub-body">
                             <div class="field">
                                 <label>排除目录/文件通配符（每行一个，如 <code>*remux*</code>）</label>
                                 <textarea class="input mono" id="tdOptExclude" rows="2" placeholder="*remux*"></textarea>
                             </div>
                             <div class="td-checks" style="margin-top:8px">
-                                <label class="check"><input type="checkbox" id="tdOptIncUnm">重新扫描已有 <code>_unmatched</code> 目录</label>
                                 <label class="check"><input type="checkbox" id="tdOptIgnNeg">忽略离线库 API 负缓存重新检索</label>
                             </div>
                         </div>
@@ -3363,7 +3373,7 @@
 <div class="modal" id="reidModal">
     <div class="modal-box" style="max-width:780px;width:95vw">
         <div class="modal-h">
-            <h3 style="display:flex;align-items:center;gap:8px"><i data-ic="wand"></i>修正识别 / 重新整理</h3>
+            <h3 style="display:flex;align-items:center;gap:8px"><i data-ic="wand"></i>单作品修正识别 <span class="hint" style="font-weight:400;font-size:12px">（仅单部电影/剧集目录或单视频）</span></h3>
             <button class="icon-btn x" data-close type="button"><i data-ic="x"></i></button>
         </div>
         <div class="modal-b" style="max-height:78vh;overflow-y:auto">
@@ -3797,20 +3807,20 @@
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261230tk10"></script>
+<script src="/static/app.js?v=20261231mdb1"></script>
 <script src="/static/configtransfer.js?v=20261229ct2"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261230tk5"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261224mdb1"></script>
-<script src="/static/merge.js?v=20261222rb2"></script>
+<script src="/static/tidy.js?v=20261231mdb1"></script>
+<script src="/static/merge.js?v=20261231mg2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/vscroll.js?v=20261228flt2"></script>
 <script src="/static/views.js?v=20261229st4"></script>
 <script src="/static/recycle.js?v=20261228fix1"></script>
 <script src="/static/links.js?v=20261228fix1"></script>
-<script src="/static/drive.js?v=20261230tk10"></script>
-<script src="/static/dual.js?v=20261229st5"></script>
+<script src="/static/drive.js?v=20261231ux2"></script>
+<script src="/static/dual.js?v=20261231ux1"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
 <script src="/static/tasks.js?v=20261230tk10"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>

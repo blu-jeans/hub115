@@ -1228,9 +1228,10 @@
             if (!resp.ok || data.ok === false) {
                 throw new Error(data.error || data.message || `加载失败 (${resp.status})`);
             }
-            // S5：静默校验且 rev 未变化时，保留副栏已加载全量 items 与 win，绝不截断回首批
+            // S5：静默校验且 rev 未变化时，保留副栏已加载全量 items 与 win，绝不截断回首批；若后台仍在对账/预热则不可提前返回以免丢轮询
             const nextRev = String(data.cache_rev || "");
-            if (silent && !force && !view.starMode && prevRev && nextRev && prevRev === nextRev && view.items.length > 0) {
+            const dualBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
+            if (silent && !force && !dualBusy && !view.starMode && prevRev && nextRev && prevRev === nextRev && view.items.length > 0) {
                 view.fetchedAt = Date.now();
                 DS.loading = false;
                 DS.errMsg = "";
@@ -1286,29 +1287,33 @@
             DS.loading = false;
             DS.errMsg = "";
             if (s.kind !== "mount" && !dualIsVirtual(view) && !view.localFilter && (s.kind !== "gd" || !s.pageToken)) {
-                const isPerm = !!(view.sqliteIndex || (view.cachePolicy && view.cachePolicy.is_permanent));
-                B.memPut(view, {
-                    ts: view.fetchedAt,
-                    isPerm,
-                    path: view.path,
-                    total: view.total,
-                    items: view.items.slice(),
-                    scope: view.scope,
-                    treeCached: view.treeCached,
-                    treeOversized: view.treeOversized,
-                    sqliteIndex: view.sqliteIndex,
-                    cacheRev: view.cacheRev,
-                    cachePolicy: view.cachePolicy,
-                    cacheExpiresAt: view.cacheExpiresAt,
-                    win: window.HubScroll ? window.HubScroll.cloneWin(view.win) : null,
-                }, lim);
+                if (dualBusy) {
+                    if (B.dropPageMem) B.dropPageMem(prov, fid);
+                } else {
+                    const isPerm = !!(view.sqliteIndex || (view.cachePolicy && view.cachePolicy.is_permanent));
+                    B.memPut(view, {
+                        ts: view.fetchedAt,
+                        isPerm,
+                        path: view.path,
+                        total: view.total,
+                        items: view.items.slice(),
+                        scope: view.scope,
+                        treeCached: view.treeCached,
+                        treeOversized: view.treeOversized,
+                        sqliteIndex: view.sqliteIndex,
+                        cacheRev: view.cacheRev,
+                        cachePolicy: view.cachePolicy,
+                        cacheExpiresAt: view.cacheExpiresAt,
+                        win: window.HubScroll ? window.HubScroll.cloneWin(view.win) : null,
+                    }, lim);
+                }
             }
             B.persistTabs();
             B.renderTabs();
             renderPaneTabStrips();
             renderDualAll();
             recomputeAndApplyDiff();
-            if (!dualIsVirtual(view) && (data.tree_dirty || data.tree_reconciling || data.tree_warming) && (opts.dirtyTry || 0) < 8) {
+            if (!dualIsVirtual(view) && dualBusy && (opts.dirtyTry || 0) < 25) {
                 const snapDirty = `${prov}:${fid}`;
                 const nextFromWarm = !!(data.tree_warming && !data.tree_dirty && !data.tree_reconciling);
                 DS.dirtyPollTimer = setTimeout(() => {
@@ -1319,7 +1324,7 @@
                     if (`${B.provKeyOf(s2)}:${B.folderIdOfView(v2)}` === snapDirty) {
                         fetchDualPage({ silent: true, skipMem: true, dirtyTry: (opts.dirtyTry || 0) + 1, fromWarmPoll: nextFromWarm });
                     }
-                }, 2200);
+                }, 1600);
             }
             if (s.kind === "mount" && dualIsFilterOn(view) && data.scanning) {
                 const snapPoll = dualFilterPollKey(view);
@@ -1845,8 +1850,9 @@
         if (statEl) {
             const dCnt = rows.filter((x) => x.is_dir).length;
             const fCnt = rows.length - dCnt;
-            statEl.textContent = rows.length ? `${view.flatMode ? "已展开" : "本页"} ${dCnt} 个文件夹, ${fCnt} 个文件` : "";
+            statEl.textContent = rows.length ? `${(view.flatMode || (view.expanded && view.expanded.size > 0)) ? "展开显示" : "本页"} ${dCnt} 个文件夹，${fCnt} 个文件` : "";
         }
+        renderDualBottomStat(view, tRows);
 
         const s = view.src || { kind: "115" };
         const is115Like = s.kind === "115" || s.kind === "p115";
@@ -2040,6 +2046,139 @@
         return (Number.isFinite(stLim) && stLim >= 1 && stLim <= 200) ? stLim : 100;
     }
 
+    function computeDualOpusStat(view, preRows) {
+        const tRows = Array.isArray(preRows) ? preRows : dualTreeRows(view);
+        const kwOn = Boolean(!view.searchMode && view.localFilter && view.localFilter.trim());
+        const selSet = view.selected instanceof Set ? view.selected : new Set();
+
+        let totDirs = 0, totFiles = 0, selDirs = 0, selFiles = 0;
+        let totBytes = 0, totPartial = false, anyKnownSize = false;
+        const countedOpenAnc = new Set();
+        const selItems = [];
+
+        for (let i = 0; i < tRows.length; i++) {
+            const r = tRows[i];
+            if (!r || !r.it) continue;
+            const it = r.it;
+            const isSel = selSet.has(it.id);
+            if (isSel) selItems.push(it);
+            if (it.is_dir) {
+                totDirs++;
+                if (isSel) selDirs++;
+            } else {
+                totFiles++;
+                if (isSel) selFiles++;
+            }
+
+            const coveredByOpen = Array.isArray(it._relNodes) && it._relNodes.some((n) => n && countedOpenAnc.has(n.cid));
+            if (coveredByOpen) continue;
+
+            if (!it.is_dir) {
+                totBytes += Number(it.size || 0);
+                anyKnownSize = true;
+            } else if (!r.open) {
+                if (it.size_ready) {
+                    totBytes += Number(it.size || 0);
+                    anyKnownSize = true;
+                    if (it.size_partial) totPartial = true;
+                } else {
+                    totPartial = true;
+                }
+            } else if (!kwOn) {
+                const ch = view.expKids instanceof Map ? view.expKids.get(it.id) : null;
+                const kids = (ch && Array.isArray(ch.items)) ? ch.items : [];
+                const incomplete = !ch || ch.loading || !!ch.error || !!ch.hasMore || Number(ch.count || 0) > kids.length;
+                if (incomplete) {
+                    if (it.size_ready) {
+                        totBytes += Number(it.size || 0);
+                        anyKnownSize = true;
+                        if (it.size_partial) totPartial = true;
+                        countedOpenAnc.add(it.id);
+                    } else {
+                        totPartial = true;
+                    }
+                }
+            }
+        }
+
+        const knownSelDirIds = new Set();
+        for (const it of selItems) {
+            if (it.is_dir && it.size_ready) knownSelDirIds.add(it.id);
+        }
+        let selBytes = 0, selPartial = false, anySelSize = false;
+        for (const it of selItems) {
+            if (Array.isArray(it._relNodes) && it._relNodes.some((n) => n && knownSelDirIds.has(n.cid))) continue;
+            if (!it.is_dir) {
+                selBytes += Number(it.size || 0);
+                anySelSize = true;
+            } else if (it.size_ready) {
+                selBytes += Number(it.size || 0);
+                anySelSize = true;
+                if (it.size_partial) selPartial = true;
+            } else {
+                selPartial = true;
+            }
+        }
+
+        return {
+            totDirs, totFiles, selDirs, selFiles,
+            totBytes, totPartial, anyKnownSize,
+            selBytes, selPartial, anySelSize,
+            hasExpanded: Boolean(view.expanded && view.expanded.size > 0),
+        };
+    }
+
+    function buildDualOpusStatHtml(st, extraMoreTxt) {
+        const dSelCls = st.selDirs > 0 ? "vs-st-sel" : "";
+        const fSelCls = st.selFiles > 0 ? "vs-st-sel" : "";
+        const sSelCls = st.selBytes > 0 ? "vs-st-sel" : "";
+        let html = `<span class="vs-opus-stat">`
+            + `<span class="vs-st-seg" title="已选文件夹 / 当前显示文件夹"><span class="vs-st-ic dir">${ic("folder")}</span><b class="${dSelCls}">${fmtNum(st.selDirs)}</b><span class="vs-st-sl">/</span><b>${fmtNum(st.totDirs)}</b></span>`
+            + `<span class="vs-st-seg" title="已选文件 / 当前显示文件"><span class="vs-st-ic file">${ic("file")}</span><b class="${fSelCls}">${fmtNum(st.selFiles)}</b><span class="vs-st-sl">/</span><b>${fmtNum(st.totFiles)}</b></span>`;
+        if (st.anyKnownSize || st.anySelSize || st.totFiles > 0) {
+            const selTxt = fmtBytes(st.selBytes) + (st.selPartial && st.selBytes > 0 ? "+" : "");
+            const totTxt = fmtBytes(st.totBytes) + (st.totPartial && st.totBytes > 0 ? "+" : "");
+            html += `<span class="vs-st-sep" aria-hidden="true"></span>`
+                + `<span class="vs-st-seg vs-st-sz" title="已选大小 / 当前显示总大小"><b class="${sSelCls}">${esc(selTxt)}</b><span class="vs-st-sl">/</span><b>${esc(totTxt)}</b></span>`;
+        }
+        if (extraMoreTxt) {
+            html += `<span class="vs-st-sep" aria-hidden="true"></span><span class="vs-st-more">${extraMoreTxt}</span>`;
+        }
+        html += `</span>`;
+        return html;
+    }
+
+    function renderDualBottomStat(view, preRows) {
+        if (!view) return;
+        const scrollOn = isDualScroll(view);
+        const st = computeDualOpusStat(view, preRows);
+        if (scrollOn) {
+            const stEl = $("#dpScrollStatus");
+            if (!stEl) return;
+            const w = ensureDualWin(view);
+            const loaded = (view.items || []).length;
+            const tot = Math.max(loaded, Number(view.total || 0));
+            const extra = (w && w.hasMore && !st.hasExpanded && tot > loaded)
+                ? `已载 <b>${fmtNum(loaded)}</b>/<b>${fmtNum(tot)}</b>`
+                : "";
+            let hint = "";
+            if (w && w.state === "loading") hint = `<span class="vs-st-hint">· 加载中…</span>`;
+            else if (w && w.state === "stale") hint = `<button type="button" class="vs-st-btn" data-dpvstail="reload">重新加载</button>`;
+            else if (w && w.state === "error") hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">重试</button>`;
+            else if (w && w.state === "paused" && w.hasMore) hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">继续加载</button>`;
+            else if (w && w.hasMore && w.origin === "live") hint = `<span class="vs-st-hint">，滚动加载更多</span>`;
+            stEl.innerHTML = buildDualOpusStatHtml(st, extra) + hint;
+        } else {
+            const totEl = $("#dpTotalText");
+            if (totEl) {
+                const extra = (!st.hasExpanded && Number(view.total || 0) > (view.items || []).length)
+                    ? `共 <b>${fmtNum(view.total)}</b> 项`
+                    : "";
+                totEl.innerHTML = buildDualOpusStatHtml(st, extra);
+            }
+        }
+    }
+
     function renderDualPager() {
         const pager = $("#dpPager");
         const pagesEl = $("#dpPages");
@@ -2061,25 +2200,8 @@
             else tagEl.textContent = "";
         }
 
-        if (scrollOn) {
-            const stEl = $("#dpScrollStatus");
-            if (stEl) {
-                const w = ensureDualWin(view);
-                const loaded = (view.items || []).length;
-                const tot = Math.max(loaded, Number(view.total || 0));
-                const txt = (!w || (!w.hasMore && w.state !== "stale"))
-                    ? `共 <b>${fmtNum(loaded)}</b> 项`
-                    : `已加载 <b>${fmtNum(loaded)}</b>${tot > loaded ? ` / <b>${fmtNum(tot)}</b>` : ""} 项`;
-                let hint = "";
-                if (w && w.state === "loading") hint = `<span class="vs-st-hint">· 加载中…</span>`;
-                else if (w && w.state === "stale") hint = `<button type="button" class="vs-st-btn" data-dpvstail="reload">重新加载</button>`;
-                else if (w && w.state === "error") hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">重试</button>`;
-                else if (w && w.state === "paused" && w.hasMore) hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">继续加载</button>`;
-                else if (w && w.hasMore && w.origin === "live") hint = `<span class="vs-st-hint">，滚动加载更多</span>`;
-                stEl.innerHTML = `<span>${txt}</span>${hint}`;
-            }
-            return;
-        }
+        renderDualBottomStat(view);
+        if (scrollOn) return;
 
         const lim = dualLimitOf(view);
         if (dpPs && H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, lim, (n) => `每页 ${n} 条`);
@@ -2094,11 +2216,11 @@
                 <button class="lk-pg-btn nav" type="button" data-dpgd="prev" ${hasPrev ? "" : "disabled"}>上一页</button>
                 <button class="lk-pg-btn on" type="button" disabled>${pNum}</button>
                 <button class="lk-pg-btn nav" type="button" data-dpgd="next" ${hasNext ? "" : "disabled"}>下一页</button>`;
-            if (totEl) totEl.textContent = view.treeCached ? `共 ${fmtNum(view.total)} 项` : `本页 ${fmtNum(view.items.length)} 项`;
+            // 已由 renderDualBottomStat 更新统计
         } else {
             const tp = Math.max(1, Math.ceil(Number(view.total || 0) / lim));
             renderPager(pagesEl, view.page || 1, tp, "data-dpg", "dpGoInp", { disabled: DS.loading });
-            if (totEl) totEl.textContent = `共 ${fmtNum(view.total || 0)} 项`;
+            // 已由 renderDualBottomStat 更新统计
         }
     }
 

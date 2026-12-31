@@ -581,6 +581,7 @@ class TidyMetaDbCfg:
     allow_private_urls: bool = False    # 仅手工配置启用：允许在线导入内网/私有地址
     max_download_mb: int = 8192         # 在线导入下载体积上限（MiB，64..65536）
     max_uncompressed_mb: int = 16384    # 在线导入解压体积上限（MiB，128..131072）
+    manifest_url: str = ""              # 可选：自定义公开库 manifest.json 地址（留空使用官方 metadb-v2 清单）
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +608,7 @@ class TidyMergeCfg:
     default_mode: str = "emby"                          # emby | folder（无启用 Emby 映射时自动回落 folder）
     movie_target_mapping: str = ""                      # 电影写入目标映射名（如 movies_new）
     movie_compare_mappings: tuple[str, ...] = ()        # 参与电影跨库比对与洗删的映射列表（含写入目标与其他只删库）
+    douban_movie_target: str = ""                       # 无 TMDB 电影（{douban-ID} + NFO）目标映射名或 115 目录路径（留空则自动识别或回落电影入库位置）
     concert_target_mapping: str = ""                    # 演唱会写入目标映射名（如 concert）
     concert_compare_mappings: tuple[str, ...] = ()      # 参与演唱会跨库比对与洗删的映射列表
     series_target_mappings: tuple[tuple[str, str], ...] = ()  # ((CAT, mapping_name), ...)，10 大分类各自映射
@@ -1387,6 +1389,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         allow_private_urls=bool(td_mdb_raw.get("allow_private_urls", False)),
         max_download_mb=max(64, min(65536, _as_int(td_mdb_raw.get("max_download_mb"), 8192, "tidy.metadb.max_download_mb"))),
         max_uncompressed_mb=max(128, min(131072, _as_int(td_mdb_raw.get("max_uncompressed_mb"), 16384, "tidy.metadb.max_uncompressed_mb"))),
+        manifest_url=str(td_mdb_raw.get("manifest_url") or "").strip(),
     )
     td_defaults = TidyDefaultsCfg(
         wash_versions=bool(td_def_raw.get("wash_versions", True)),
@@ -1440,11 +1443,22 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     mg_custom_cid = str(td_m.get("custom_folder_cid") or "").strip()
     if mg_custom_cid and not mg_custom_cid.isdigit():
         raise ConfigError(f"tidy.merge.custom_folder_cid 必须为纯数字 CID: {mg_custom_cid!r}")
+    mg_has_explicit_routes = any(
+        bool(td_m.get(k))
+        for k in (
+            "movie_target_mapping",
+            "concert_target_mapping",
+            "series_target_mappings",
+            "series_default_mapping",
+            "custom_folder_cid",
+        )
+    )
     td_merge = TidyMergeCfg(
-        configured=bool(td_m.get("configured", bool(td_m))),
+        configured=bool(td_m.get("configured", mg_has_explicit_routes)),
         default_mode=mg_mode,
         movie_target_mapping=str(td_m.get("movie_target_mapping") or "").strip(),
         movie_compare_mappings=_clean_str_tuple(td_m.get("movie_compare_mappings"), "tidy.merge.movie_compare_mappings"),
+        douban_movie_target=str(td_m.get("douban_movie_target") or "").strip(),
         concert_target_mapping=str(td_m.get("concert_target_mapping") or "").strip(),
         concert_compare_mappings=_clean_str_tuple(td_m.get("concert_compare_mappings"), "tidy.merge.concert_compare_mappings"),
         series_target_mappings=mg_series_pairs,

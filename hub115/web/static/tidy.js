@@ -44,6 +44,8 @@
 
     const TD = {
         status: null,
+        mdbUpdate: null,
+        mdbUpdChecking: false,
         scanCid: "",
         scanPath: "",
         scopeInfo: null,
@@ -147,7 +149,11 @@
             : `<span class="badge b-amber">TMDB 未配置</span>`;
         const zhLbl = st.zh_backend === "zhconv" ? "zhconv" : "内置 Unihan";
         const zhBadge = `<span class="badge b-gray" title="繁简转换后端">${esc(zhLbl)}</span>`;
-        bar.innerHTML = `${mdbBadge}${tmdbBadge}${zhBadge}`;
+        const upd = TD.mdbUpdate || (window.HubMetaUpd && window.HubMetaUpd.get && window.HubMetaUpd.get()) || null;
+        const updBadge = (upd && upd.has_update)
+            ? `<button type="button" class="badge b-cyan td-upd-pill" id="tdModalMdbUpdBtn" title="${esc(upd.update_summary || "发现新版离线元数据库，点击前往更新（不影响本机沉淀与已整理文件）")}"><span class="dot"></span>新库可用${upd.release_tag ? " (" + esc(upd.release_tag) + ")" : ""}</button>`
+            : "";
+        bar.innerHTML = `${mdbBadge}${updBadge}${tmdbBadge}${zhBadge}`;
 
         const guide = $("#tdNotReadyGuide");
         if (guide) {
@@ -253,9 +259,18 @@
         if ($("#tdOptJunk")) $("#tdOptJunk").checked = !!defs.clean_junk;
         if ($("#tdOptL05")) $("#tdOptL05").checked = !!defs.use_name_size_l0;
         if ($("#tdOptNfo")) $("#tdOptNfo").checked = false;
+        const miAvail = !!(TD.status && TD.status.mediainfo_available);
+        if ($("#tdOptMi")) {
+            $("#tdOptMi").disabled = !miAvail;
+            $("#tdOptMi").checked = miAvail;
+        }
+        if ($("#tdOptMiHint")) {
+            $("#tdOptMiHint").textContent = miAvail ? "" : "（未安装 mediainfo CLI，暂不可用）";
+        }
         if ($("#tdOptSink")) $("#tdOptSink").checked = !!(mdb.ready && mdb.writable);
         if ($("#tdOptExclude")) $("#tdOptExclude").value = "";
         if ($("#tdOptIncUnm")) $("#tdOptIncUnm").checked = false;
+        if ($("#tdOptIncRev")) $("#tdOptIncRev").checked = false;
         if ($("#tdOptIgnNeg")) $("#tdOptIgnNeg").checked = false;
     }
 
@@ -313,6 +328,21 @@
             }
             if (!blocks.length && !warns.length) {
                 html = `<div class="td-alert ok">安全预检通过：将仅原地整理当前目录及其子目录内的文件（目录内相互洗版，不跨库对比）。</div>`;
+            }
+            const pd = sc.pending_dirs || {};
+            if (!blocks.length && pd.only_pending) {
+                const picked = [];
+                if (pd.has_unmatched) {
+                    if ($("#tdOptIncUnm")) $("#tdOptIncUnm").checked = true;
+                    picked.push("_unmatched");
+                }
+                if (pd.has_review) {
+                    if ($("#tdOptIncRev")) $("#tdOptIncRev").checked = true;
+                    picked.push("_review");
+                }
+                if (picked.length) {
+                    html += `<div class="td-alert info" style="margin-top:8px">检测到当前目录仅剩 <b>${picked.join(" / ")}</b>，已自动勾选重新扫描并按最新规则重新识别；识别成功将归位至当前目录的 <code>电影/</code> 或 <code>剧集/</code>。</div>`;
+                }
             }
             $("#tdScopeBox").innerHTML = html;
             const canStart = !blocks.length && !!(TD.status && TD.status.ready && TD.status.master_ready) && !(act && ACTIVE_STATES.has(act.state));
@@ -381,9 +411,11 @@
             clean_junk: !!($("#tdOptJunk") && $("#tdOptJunk").checked),
             match_name_size: !!($("#tdOptL05") && $("#tdOptL05").checked),
             read_nfo: !!($("#tdOptNfo") && $("#tdOptNfo").checked),
+            probe_mediainfo: !!($("#tdOptMi") && !$("#tdOptMi").disabled && $("#tdOptMi").checked),
             sink: !!($("#tdOptSink") && !$("#tdOptSink").disabled && $("#tdOptSink").checked),
             exclude: excl,
             include_unmatched: !!($("#tdOptIncUnm") && $("#tdOptIncUnm").checked),
+            include_review: !!($("#tdOptIncRev") && $("#tdOptIncRev").checked),
             ignore_neg_cache: !!($("#tdOptIgnNeg") && $("#tdOptIgnNeg").checked),
         };
     }
@@ -443,8 +475,9 @@
                 const ph = job.phase || p.phase || "";
                 const cur = Number(p.cur || 0), tot = Number(p.total || 0);
                 let pct = 12;
-                if (ph === "tree") pct = 22;
-                else if (ph === "resolve") pct = tot > 0 ? Math.min(92, 25 + Math.round((cur / tot) * 67)) : 45;
+                if (ph === "tree") pct = 20;
+                else if (ph === "resolve") pct = tot > 0 ? Math.min(78, 22 + Math.round((cur / tot) * 56)) : 45;
+                else if (ph === "mediainfo") pct = tot > 0 ? Math.min(96, 80 + Math.round((cur / tot) * 16)) : 84;
                 else if (ph === "done") pct = 100;
                 $("#tdPrevProgTxt").textContent = p.msg || `阶段：${ph || job.state}`;
                 $("#tdPrevBarFill").style.width = pct + "%";
@@ -488,10 +521,8 @@
                 loadHistory();
                 refreshStatus();
                 if ((job.kind === "apply" || job.kind === "undo_cloud") && (job.state === "done" || job.state === "partial")) {
-                    const summ = job.summary || {};
-                    const tc = summ.touched_all ? "*" : (summ.touched_cids || [job.scan_cid]);
                     if (window.HubDrive && typeof window.HubDrive.invalidate === "function") {
-                        window.HubDrive.invalidate(tc);
+                        window.HubDrive.invalidate("*");
                     }
                     toast(`${KIND_ZH[job.kind] || "作业"}已完成，已自动刷新云盘目录缓存`, "ok");
                 } else if (job.state === "failed") {
@@ -645,6 +676,11 @@
                 ? `<span class="badge ${(ui.fatal_risks || []).length ? "b-red" : "b-amber"}" title="${esc((ui.risks || []).join("; "))}">风险: ${esc((ui.risks || [])[0])}</span>`
                 : "";
             const washTag = u.has_wash ? `<span class="badge b-amber">含洗版淘汰</span>` : "";
+            const nfoTag = (u.has_nfo || ui.has_nfo)
+                ? `<span class="badge b-cyan" title="TMDB 未收录，将按豆瓣 ID 归档并自动生成标准 Emby NFO 与尝试下载海报">豆瓣 NFO</span>`
+                : "";
+            const inPlace = !!ui.in_place || u.op_count === 0;
+            const inPlaceTag = inPlace ? `<span class="badge b-gray">原位保留</span>` : "";
             const layerTag = u.source_layer ? `<span class="td-layer mono">${esc(u.source_layer)}</span>` : "";
             const targetTitle = ui.folder_name && ui.folder_name !== u.label
                 ? `<span class="td-arrow">→</span><span class="td-dst-title">${esc(ui.folder_name)}</span>`
@@ -652,7 +688,7 @@
 
             let opsHtml = "";
             if (exp) {
-                opsHtml = `<div class="td-ops-tbl">` + (u.ops || []).map((o) => {
+                const opRows = (u.ops || []).map((o) => {
                     if (o.act === "delete") {
                         const win = o.wash_winner_name ? ` <span class="hint">← 保留 ${esc(o.wash_winner_name)}</span>` : "";
                         return `<div class="td-op-row del">
@@ -668,16 +704,31 @@
                         <span class="td-arrow">→</span>
                         <span class="mono td-op-dst" title="${esc(o.dst_rel)}">${esc(o.dst_rel)}</span>
                     </div>`;
-                }).join("") + `</div>`;
+                });
+                if (!opRows.length) {
+                    const sfs = ui.sample_files || [];
+                    const rsnTxt = (ui.risks || []).length ? `风险：${(ui.risks || []).join("；")}` : (ui.note || "已在目标位置，本次无需移动");
+                    opRows.push(...sfs.map((sf) => `<div class="td-op-row">
+                        <span class="badge b-gray">原位保留</span>
+                        <span class="mono td-op-src" title="${esc(sf.rel || "")}">${esc(sf.rel || "")}</span>
+                        <span class="mono hint">${fmtBytes(sf.size || 0)}</span>
+                        <span class="td-op-rsn">${esc(rsnTxt)}</span>
+                    </div>`));
+                    if (!opRows.length) {
+                        opRows.push(`<div class="td-op-row"><span class="badge b-gray">原位保留</span><span class="td-op-rsn">${esc(rsnTxt)}</span></div>`);
+                    }
+                }
+                opsHtml = `<div class="td-ops-tbl">${opRows.join("")}</div>`;
             }
 
+            const cntTxt = inPlace ? `${ui.file_count || 0} 文件` : `${u.op_count} 项`;
             return `<div class="td-unit ${exp ? "open" : ""}" data-tdu="${u.idx}">
                 <div class="td-unit-h" data-tdu-toggle="${u.idx}">
                     <span class="td-caret">${exp ? "▾" : "▸"}</span>
                     ${catBadge}
                     <span class="td-unit-lbl" title="${esc(u.label)}">${esc(u.label)}</span>
                     ${targetTitle}
-                    <span class="td-unit-meta">${washTag}${risks}${layerTag}<span class="hint mono">${u.op_count} 项</span></span>
+                    <span class="td-unit-meta">${nfoTag}${washTag}${inPlaceTag}${risks}${layerTag}<span class="hint mono">${cntTxt}</span></span>
                 </div>
                 ${opsHtml}
             </div>`;
@@ -1003,18 +1054,230 @@
     }
 
     // ============================================================ 系统设置：离线元数据库管理 & Overrides
+    function fmtUpdTime(ts) {
+        if (!ts) return "";
+        try {
+            const dt = new Date(Number(ts) * 1000);
+            const hh = String(dt.getHours()).padStart(2, "0");
+            const mm = String(dt.getMinutes()).padStart(2, "0");
+            return `${hh}:${mm}`;
+        } catch (_) { return ""; }
+    }
+
+    function renderSettingsMetaDbUpdate(upd) {
+        const box = $("#setTidyMdbUpd");
+        const chkBtn = $("#setTidyCheckUpdBtn");
+        if (chkBtn) {
+            chkBtn.disabled = !!TD.mdbUpdChecking;
+            const icEl = chkBtn.querySelector("i,svg");
+            if (icEl) icEl.classList.toggle("spin", !!TD.mdbUpdChecking);
+        }
+        if (!box) return;
+        if (!upd) {
+            box.style.display = "none";
+            return;
+        }
+        const meta = upd.meta || {};
+        const fp = upd.fp || {};
+        const mode = upd.local_mode || (TD.mdbState && TD.mdbState.mode) || "off";
+        const relTag = upd.release_tag || meta.remote_date || fp.remote_date || "";
+        const relUrl = upd.release_url || "https://github.com/blu-jeans/hub115/releases/tag/metadb-v2";
+        const busy = !!TD.setImportJobId;
+        const dis = busy ? "disabled" : "";
+        const chkTimeTxt = upd.checked_at ? ` · 检查于 ${fmtUpdTime(upd.checked_at)}` : "";
+
+        // 状态 1：有新版本（含 v1 升级到 v2）
+        if (upd.has_update) {
+            box.className = "td-mdb-upd has-upd";
+            box.style.display = "";
+            const chips = [];
+            if (meta.has_update) {
+                const fromLbl = upd.local_schema_family === "v1" ? "v1 旧版" : (meta.local_date || meta.local_dataset_id || "当前");
+                const sz = meta.gz_bytes ? ` · 压缩 ${fmtBytes(meta.gz_bytes)}${meta.raw_bytes ? " / 解压 " + fmtBytes(meta.raw_bytes) : ""}` : "";
+                chips.push(`<span class="td-mdb-upd-chip"><b>核心元数据包</b> <span class="mono">${esc(fromLbl)} → ${esc(meta.remote_date || relTag)}</span>${sz}</span>`);
+            }
+            if (fp.has_update) {
+                const fromLbl = fp.local_date || fp.local_dataset_id || "当前";
+                const sz = fp.gz_bytes ? ` · 压缩 ${fmtBytes(fp.gz_bytes)}${fp.raw_bytes ? " / 解压 " + fmtBytes(fp.raw_bytes) : ""}` : "";
+                chips.push(`<span class="td-mdb-upd-chip"><b>文件指纹包</b> <span class="mono">${esc(fromLbl)} → ${esc(fp.remote_date || relTag)}</span>${sz}</span>`);
+            }
+            const locC = upd.local_counts || {};
+            const locTip = upd.local_has_data
+                ? `当前本机沉淀（覆盖 ${fmtNum(locC.local_overrides || 0)} / 指纹 ${fmtNum(locC.local_sha1 || 0)} / 活别名 ${fmtNum(locC.live_aliases || 0)}）`
+                : "本机叠加层 (ctmdb_local.sqlite)";
+
+            let acts = "";
+            let note = `安全保障：仅原子替换只读公共包，${locTip}、人工钉选与已整理入库的 115 / Emby 媒体库<b>零影响</b>；升级后自动保留上一版便于随时回退。`;
+            if (mode === "external") {
+                note = `当前为<b>自有本地目录模式</b>（<code>${esc(upd.local_external_path || "")}</code>）：` +
+                    `可前往发布页下载新版直接覆盖目录内 <code>ctmdb.sqlite</code> / <code>ctmdb_fp.sqlite</code>（<b>切勿覆盖 <code>ctmdb_local.sqlite</code></b>），` +
+                    `或点击右侧「转为托管并一键更新」（将自动无损复制当前 <code>ctmdb_local.sqlite</code> 至托管目录并保留原文件）。`;
+                const updRoles = [meta.has_update ? "public_meta" : "", fp.has_update ? "public_fp" : ""].filter(Boolean).join(",");
+                acts = `<a class="btn btn-primary btn-xs" href="${esc(relUrl)}" target="_blank" rel="noopener">前往发布页手动下载 ↗</a>` +
+                    `<button class="btn btn-ghost btn-xs" type="button" data-tdofupd="${esc(updRoles || "public_meta")}" ${dis}>转为托管并一键更新</button>`;
+            } else {
+                if (meta.has_update && fp.has_update) {
+                    acts = `<button class="btn btn-primary btn-xs" type="button" data-tdofupd="public_meta,public_fp" ${dis}>一键全部更新（元数据 + 指纹包）</button>` +
+                        `<button class="btn btn-ghost btn-xs" type="button" data-tdofupd="public_meta" ${dis}>仅更元数据包</button>` +
+                        `<button class="btn btn-ghost btn-xs" type="button" data-tdofupd="public_fp" ${dis}>仅更指纹包</button>`;
+                } else if (meta.has_update) {
+                    acts = `<button class="btn btn-primary btn-xs" type="button" data-tdofupd="public_meta" ${dis}>${upd.local_schema_family === "v1" ? "一键升级至 MetaDB v2" : "一键更新元数据包"}</button>`;
+                } else if (fp.has_update) {
+                    acts = `<button class="btn btn-primary btn-xs" type="button" data-tdofupd="public_fp" ${dis}>一键更新指纹包</button>`;
+                }
+            }
+            const notesBlock = upd.notes ? `<div class="td-mdb-upd-note" style="color:var(--text-2)">更新说明：${esc(upd.notes)}</div>` : "";
+            box.innerHTML = `
+                <div class="td-mdb-upd-h">
+                    <span class="td-mdb-upd-title"><span class="dot"></span><span>发现新版离线元数据库 MetaDB v${esc(upd.schema_version || "2.0")}${relTag ? " (" + esc(relTag) + ")" : ""}</span></span>
+                    <a class="hint" href="${esc(relUrl)}" target="_blank" rel="noopener" style="text-decoration:underline">查看发布页 ↗</a>
+                </div>
+                ${chips.length ? `<div class="td-mdb-upd-diffs">${chips.join("")}</div>` : ""}
+                ${notesBlock}
+                <div class="td-mdb-upd-note">${note}</div>
+                <div class="td-mdb-upd-acts">${acts}</div>
+            `;
+            return;
+        }
+
+        // 状态 2：检查失败且无缓存
+        if (upd.check_error && !upd.checked_at) {
+            box.className = "td-mdb-upd is-err";
+            box.style.display = "";
+            box.innerHTML = `
+                <div class="td-mdb-upd-h">
+                    <span>检查官方离线库更新失败：${esc(upd.check_error)}</span>
+                    <button class="btn btn-ghost btn-xs" type="button" data-tdofretry="1">重试</button>
+                </div>`;
+            return;
+        }
+
+        // 状态 3：已安装公开包且为最新（或本地版本更新）
+        if (meta.installed || fp.installed) {
+            const localNewer = meta.state === "local_newer" || fp.state === "local_newer";
+            const locDate = meta.local_date || fp.local_date || "";
+            const txt = localNewer
+                ? `本地离线库版本 (${esc(locDate || "自建")}) 不低于线上最新公开版 (${esc(relTag || "v2.0")})`
+                : `官方公开离线库已是最新（MetaDB v${esc(upd.schema_version || "2.0")}${relTag ? " · " + esc(relTag) : ""}）`;
+            const optFpBtn = (mode === "managed" && meta.installed && !fp.installed && fp.available)
+                ? `<button class="btn btn-ghost btn-xs" type="button" data-tdofupd="public_fp" ${dis}>可选补装指纹包 (${fmtBytes(fp.gz_bytes || 0)})</button>`
+                : "";
+            const errNote = upd.check_error ? `<span class="hint" style="color:#fbbf24"> · 上次刷新失败</span>` : "";
+            box.className = "td-mdb-upd is-ok";
+            box.style.display = "";
+            box.innerHTML = `
+                <div class="td-mdb-upd-h">
+                    <span><span class="badge b-green" style="margin-right:6px">最新</span>${txt}<span class="hint">${chkTimeTxt}</span>${errNote}</span>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                        ${optFpBtn}
+                        <a class="hint" href="${esc(relUrl)}" target="_blank" rel="noopener">发布页 ↗</a>
+                    </div>
+                </div>`;
+            return;
+        }
+
+        // 状态 4：纯本机层 / 纯在线模式，展示官方公开库快捷一键导入入口
+        if (meta.available) {
+            box.className = "td-mdb-upd";
+            box.style.display = "";
+            const szMeta = meta.gz_bytes ? fmtBytes(meta.gz_bytes) : "";
+            const szFp = fp.gz_bytes ? fmtBytes(fp.gz_bytes) : "";
+            box.innerHTML = `
+                <div class="td-mdb-upd-h">
+                    <span>官方公开离线库 <b>MetaDB v${esc(upd.schema_version || "2.0")} (${esc(relTag)})</b> 可用：核心元数据包 ${szMeta}${fp.available ? " · 可选指纹包 " + szFp : ""}（导入后本机沉淀仍独立保留）</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <button class="btn btn-primary btn-xs" type="button" data-tdofupd="public_meta" ${dis}>一键导入元数据包</button>
+                        ${fp.available ? `<button class="btn btn-ghost btn-xs" type="button" data-tdofupd="public_meta,public_fp" ${dis}>导入全部（含指纹包）</button>` : ""}
+                    </div>
+                </div>`;
+            return;
+        }
+        box.style.display = "none";
+    }
+
+    async function checkSettingsMetaDbUpdate(force) {
+        TD.mdbUpdChecking = true;
+        renderSettingsMetaDbUpdate(TD.mdbUpdate);
+        try {
+            const d = await api(`/api/tidy/metadb/check-update${force ? "?force=1" : ""}`);
+            TD.mdbUpdate = d;
+            if (window.HubMetaUpd && window.HubMetaUpd.set) window.HubMetaUpd.set(d);
+            renderSettingsMetaDbUpdate(d);
+            renderModalStatusBar();
+            if (force) {
+                if (d.check_error) toast("检查失败：" + d.check_error, "err");
+                else if (d.has_update) toast(d.update_summary || "发现新版离线元数据库", "ok");
+                else toast("当前离线元数据库已是最新版本", "ok");
+            }
+        } catch (e) {
+            if (force) toast("检查离线库更新失败：" + e.message, "err");
+        } finally {
+            TD.mdbUpdChecking = false;
+            renderSettingsMetaDbUpdate(TD.mdbUpdate);
+        }
+    }
+
+    async function startOfficialMetaDbUpdate(rolesCsv) {
+        const roles = String(rolesCsv || "").split(",").map((x) => x.trim()).filter(Boolean);
+        if (!roles.length) return;
+        const upd = TD.mdbUpdate || {};
+        const meta = upd.meta || {};
+        const fp = upd.fp || {};
+        const names = [];
+        let totDl = 0;
+        if (roles.includes("public_meta")) {
+            names.push(`核心元数据包 <code>${esc(meta.file || "ctmdb.sqlite.gz")}</code>（${fmtBytes(meta.gz_bytes || 0)}）`);
+            totDl += Number(meta.gz_bytes || 0);
+        }
+        if (roles.includes("public_fp")) {
+            names.push(`文件指纹包 <code>${esc(fp.file || "ctmdb_fp.sqlite.gz")}</code>（${fmtBytes(fp.gz_bytes || 0)}）`);
+            totDl += Number(fp.gz_bytes || 0);
+        }
+        const isExt = (upd.local_mode || (TD.mdbState && TD.mdbState.mode)) === "external";
+        const extWarn = isExt
+            ? `<div class="hint" style="margin-top:8px;color:#fbbf24">当前为自有本地目录模式：切换至托管模式时，系统会自动把原目录 <code>ctmdb_local.sqlite</code> 无损复制一份到托管目录（原目录文件完整保留不删）。</div>`
+            : "";
+        const hasProxy = !!(TD.status && TD.status.proxy && TD.status.proxy.configured);
+        const wantProxy = ($("#setTidyImpProxy") && $("#setTidyImpProxy").checked) || hasProxy;
+        const pxHint = wantProxy ? "将经由已配置的整理代理下载" : "将直连 GitHub Releases 下载";
+        const ok = await confirmDlg(
+            "一键更新官方离线元数据库",
+            `即将流式下载、校验 SHA-256、执行防泄漏审计并原子切换：<br><div style="margin:6px 0">${names.join("<br>")}</div>` +
+            `<div class="hint">合计下载约 <b>${fmtBytes(totDl)}</b>（${pxHint}）。更新仅替换只读公共包，本机沉淀 <code>ctmdb_local.sqlite</code>、人工钉选与已整理入库的文件<b>完全不受影响</b>。</div>${extWarn}`,
+            { ok: "开始无损更新" }
+        );
+        if (!ok) return;
+        try {
+            const r = await api("/api/tidy/metadb/update-official", {
+                body: { roles, use_proxy: wantProxy },
+            });
+            TD.setImportJobId = r.job_id;
+            renderSettingsMetaDbUpdate(TD.mdbUpdate);
+            toast("已启动官方离线库无损更新，可在下方查看实时进度", "info");
+            pollSettingsImportJob(r.job_id);
+        } catch (e) {
+            toast("启动更新失败：" + e.message, "err");
+        }
+    }
+
     async function loadSettingsCard() {
         const card = $("#setTidyCard");
         if (!card) return;
         try {
-            const [st, cand, ov] = await Promise.all([
+            const [st, cand, ov, upd] = await Promise.all([
                 api("/api/tidy/status"),
                 api("/api/tidy/metadb/candidates").catch(() => null),
                 api("/api/tidy/overrides").catch(() => null),
+                api("/api/tidy/metadb/check-update").catch(() => null),
             ]);
             TD.status = st;
             TD.candidates = cand;
+            if (upd) {
+                TD.mdbUpdate = upd;
+                if (window.HubMetaUpd && window.HubMetaUpd.set) window.HubMetaUpd.set(upd);
+            }
             renderSettingsMetaDb(st, cand);
+            renderSettingsMetaDbUpdate(TD.mdbUpdate);
             if (ov && $("#setTidyOverridesTxt")) {
                 $("#setTidyOverridesTxt").value = JSON.stringify(ov.rules || {}, null, 2);
                 const oc = $("#setTidyOvCnt");
@@ -1258,7 +1521,12 @@
             } else {
                 toast(`${KIND_ZH[j.kind] || "操作"}失败：${j.error || ""}`, "err");
             }
-            loadSettingsCard();
+            await loadSettingsCard();
+            if (window.HubMetaUpd && window.HubMetaUpd.refresh) {
+                window.HubMetaUpd.refresh("local").then((d) => {
+                    if (d) { TD.mdbUpdate = d; renderSettingsMetaDbUpdate(d); renderModalStatusBar(); }
+                });
+            }
         } catch (_) {
             TD.setPollTimer = setTimeout(() => pollSettingsImportJob(jobId), 2500);
         }
@@ -1291,6 +1559,12 @@
             $$("#tdOnlySeg button").forEach((x) => x.classList.toggle("on", x === b));
         });
         $("#tdGotoSetBtn")?.addEventListener("click", () => {
+            $("#tidyModal").classList.remove("show");
+            stopModalPoll();
+            go("settings/tidy");
+        });
+        $("#tdReadyBar")?.addEventListener("click", (ev) => {
+            if (!ev.target.closest("#tdModalMdbUpdBtn")) return;
             $("#tidyModal").classList.remove("show");
             stopModalPoll();
             go("settings/tidy");
@@ -1383,9 +1657,9 @@
             handleHistoryAction(b.dataset.tdh, Number(b.dataset.jid));
         });
 
-        // 关闭弹窗时停轮询
+        // 关闭弹窗时停轮询（点击弹窗外遮罩不会关闭 #tidyModal，严禁因此误停轮询导致进度僵死）
         $("#tidyModal")?.addEventListener("click", (ev) => {
-            if (ev.target.closest("[data-close]") || ev.target === $("#tidyModal")) {
+            if (ev.target.closest("[data-close]")) {
                 stopModalPoll();
             }
         });
@@ -1481,6 +1755,18 @@
         $("#setTidyImpCancelBtn")?.addEventListener("click", async () => {
             if (!TD.setImportJobId) return;
             try { await api(`/api/tidy/jobs/${TD.setImportJobId}/cancel`, { body: {} }); toast("已发送取消请求", "info"); } catch (e) { toast(e.message, "err"); }
+        });
+
+        $("#setTidyCheckUpdBtn")?.addEventListener("click", () => {
+            checkSettingsMetaDbUpdate(true);
+        });
+
+        $("#setTidyMdbUpd")?.addEventListener("click", (ev) => {
+            const retry = ev.target.closest("button[data-tdofretry]");
+            if (retry) { checkSettingsMetaDbUpdate(true); return; }
+            const btn = ev.target.closest("button[data-tdofupd]");
+            if (!btn || btn.disabled) return;
+            startOfficialMetaDbUpdate(btn.dataset.tdofupd);
         });
 
         $("#setTidyVerifyBtn")?.addEventListener("click", async () => {

@@ -27,6 +27,7 @@ _WHITELIST_PATTERNS = (
     re.compile(r"^/tv/\d+/season/\d+$"),
     re.compile(r"^/movie/\d+$"),
     re.compile(r"^/find/[^/]+$"),
+    re.compile(r"^/douban/(?:rexxar|imdb)$"),
 )
 
 _SENTINEL_MISS = object()
@@ -51,6 +52,11 @@ def compute_tmdb_ttl_seconds(path: str, payload: Any) -> int:
     day = 86400
     if payload is None:
         return 3 * day  # 404 负结果 3 天
+
+    if path.startswith("/douban/"):
+        if isinstance(payload, list):
+            return (7 * day) if payload else (2 * day)
+        return 7 * day
 
     if not isinstance(payload, dict):
         return 7 * day

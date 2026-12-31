@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 from api115.planner import FileMoveTask, ScheduledTask, compile_collision_free_schedule
 from api115.ratelimit import BudgetExceededError
 
+from .douban_nfo import download_douban_poster, is_valid_douban_poster_url, render_movie_nfo_xml
 from .organizer import TidyCancelledError
 from .p115_fs import P115FS
 
@@ -103,6 +104,7 @@ class P115Executor:
         cancel_fn: Optional[Callable[[], bool]] = None,
         guard_fn: Optional[Callable[[str, str], bool]] = None,
         on_cloud_change: Optional[Callable[[set[str]], None]] = None,
+        poster_proxy: str = "",
     ):
         self.api = api_client
         self.scan_cid = str(scan_cid or "0").strip()
@@ -118,6 +120,7 @@ class P115Executor:
         self.cancel_fn = cancel_fn
         self.guard_fn = guard_fn
         self.on_cloud_change = on_cloud_change
+        self.poster_proxy = str(poster_proxy or "").strip()
         self.guard_skipped = 0
         self.skipped_changed = 0
         self.touched_dirs_all: set[str] = {self.scan_cid, self.out_cid}
@@ -582,8 +585,43 @@ class P115Executor:
 
             budget_stopped = False
             try:
-                # ---------- P0: 创建不存在的目标叶子目录 ----------
+                # ---------- P0: 创建不存在的目标目录（逐级补齐缺失中间目录，使 ops_115 完整记录 parent_cid/name 供 0-API 缓存回放直建） ----------
                 _check_cancel("P0")
+                known_out_cids = set(self.known_out_dirs.values())
+
+                def _ensure_dir_chain(rel_d: str) -> str:
+                    norm_d = _norm_rel(rel_d)
+                    if not norm_d:
+                        return self.out_cid
+                    if norm_d in dst_rel_to_cid:
+                        return dst_rel_to_cid[norm_d]
+                    parts = [seg for seg in norm_d.split("/") if seg]
+                    cur_pid = self.out_cid
+                    cur_rel = ""
+                    for seg in parts:
+                        nxt_rel = f"{cur_rel}/{seg}" if cur_rel else seg
+                        existing_cid = dst_rel_to_cid.get(nxt_rel)
+                        if existing_cid:
+                            cur_pid = existing_cid
+                            cur_rel = nxt_rel
+                            continue
+                        cid = self.api.ensure_dir(seg, pid=cur_pid)
+                        was_known = (cid in known_out_cids)
+                        dst_rel_to_cid[nxt_rel] = cid
+                        if not was_known:
+                            newly_created_cids.add(cid)
+                        _write_log({
+                            "phase": "mkdir",
+                            "cid": cid,
+                            "parent_cid": cur_pid,
+                            "name": seg,
+                            "rel_path": nxt_rel,
+                            "preexisting": was_known,
+                        })
+                        cur_pid = cid
+                        cur_rel = nxt_rel
+                    return cur_pid
+
                 all_needed_dsts = sorted({
                     st.task.dst_rel_dir for st in schedule.items
                     if st.mode not in ("SKIP", "CONFLICT", "INPLACE", "TMP_INPLACE") and st.task.dst_rel_dir
@@ -594,12 +632,7 @@ class P115Executor:
                     emit(f" [P0 建目录] 需新建目标叶子目录 {len(mkdir_leaves)} 个（已存在目录 0 次调用）...")
                     for idx_m, rel_d in enumerate(mkdir_leaves, 1):
                         _check_cancel("P0")
-                        cid = self.api.ensure_dir(rel_d, pid=self.out_cid)
-                        was_known = (cid in self.known_out_dirs.values())
-                        dst_rel_to_cid[rel_d] = cid
-                        if not was_known:
-                            newly_created_cids.add(cid)
-                        _write_log({"phase": "mkdir", "cid": cid, "rel_path": rel_d, "preexisting": was_known})
+                        _ensure_dir_chain(rel_d)
                         if idx_m % 10 == 0 or idx_m == len(mkdir_leaves):
                             _emit_phase("P0", idx_m, len(mkdir_leaves), f"新建目录 {idx_m}/{len(mkdir_leaves)}")
                     _fsync_log()
@@ -608,12 +641,7 @@ class P115Executor:
                 # 确保所有非叶子但作为 move 目标的相对目录也有 cid
                 for rel_d in all_needed_dsts:
                     if rel_d not in dst_rel_to_cid:
-                        cid = self.api.ensure_dir(rel_d, pid=self.out_cid)
-                        was_known = (cid in self.known_out_dirs.values())
-                        dst_rel_to_cid[rel_d] = cid
-                        if not was_known:
-                            newly_created_cids.add(cid)
-                        _write_log({"phase": "mkdir", "cid": cid, "rel_path": rel_d, "preexisting": was_known})
+                        _ensure_dir_chain(rel_d)
                 _fsync_log()
 
                 # ---------- P1: 前置改名（RM 最终名 + TMP 临时名 + 安全原地改名；逐块实时落盘 ops 日志） ----------
@@ -1026,11 +1054,80 @@ class P115Executor:
                             except Exception as exc:
                                 emit(f"   [警告] 离线库沉淀失败 ({uo.get('label', '')}): {exc}")
 
+                    # 纯豆瓣兜底单元：为 Emby 自动生成并上传标准 <视频名>.nfo 与可选海报 poster.jpg（失败不影响主流程）
+                    nfo_meta = uo.get("nfo_meta") or (
+                        res_obj.nfo_meta if (res_obj is not None and hasattr(res_obj, "nfo_meta")) else None
+                    )
+                    if nfo_meta and hasattr(self.api, "upload_small_bytes"):
+                        lead_v = next((st for st in v_tasks if st.task.act == "move" and st.task.dst_rel_dir), None)
+                        dst_cid_nfo = dst_rel_to_cid.get(lead_v.task.dst_rel_dir) if lead_v is not None else ""
+                        if lead_v is not None and dst_cid_nfo:
+                            dir_names_low = set(existing_names.get(f"cid:{dst_cid_nfo}", set()))
+                            if dst_cid_nfo not in newly_created_cids and f"cid:{dst_cid_nfo}" not in existing_names:
+                                try:
+                                    for ch in self.api.list_dir_children(dst_cid_nfo, dirs_only=False):
+                                        cnm = str(ch.get("name") or "").strip().lower()
+                                        if cnm:
+                                            dir_names_low.add(cnm)
+                                except Exception:
+                                    pass
+                            v_final_name = fid_cur_name.get(lead_v.task.fid, lead_v.task.final_name)
+                            nfo_name = f"{os.path.splitext(v_final_name)[0]}.nfo"
+                            if nfo_name.lower() not in dir_names_low:
+                                try:
+                                    nfo_bytes = render_movie_nfo_xml(nfo_meta).encode("utf-8")
+                                    u_nfo = self.api.upload_small_bytes(nfo_name, nfo_bytes, pid=dst_cid_nfo)
+                                    dir_names_low.add(nfo_name.lower())
+                                    _write_log({
+                                        "phase": "write_nfo",
+                                        "cid": dst_cid_nfo,
+                                        "fid": str(u_nfo.get("fid") or ""),
+                                        "name": nfo_name,
+                                        "size": len(nfo_bytes),
+                                        "douban_id": nfo_meta.get("douban_id"),
+                                    })
+                                    _fsync_log()
+                                    _notify_touched({dst_cid_nfo})
+                                    emit(f"   [豆瓣 NFO] 已生成并{u_nfo.get('mode', '上传')}: {lead_v.task.dst_rel_dir}/{nfo_name}")
+                                except Exception as exc:
+                                    emit(f"   [警告] 生成/上传豆瓣 NFO 失败 ({nfo_name}): {exc}")
+
+                            poster_url = str(nfo_meta.get("poster_url") or "").strip()
+                            has_poster = any(
+                                pn in dir_names_low for pn in ("poster.jpg", "poster.jpeg", "poster.png", "poster.webp")
+                            )
+                            if not has_poster and is_valid_douban_poster_url(poster_url):
+                                try:
+                                    dl_p = download_douban_poster(poster_url, proxy=self.poster_proxy)
+                                    if dl_p is not None:
+                                        img_bytes, img_ext = dl_p
+                                        poster_name = f"poster{img_ext}"
+                                        u_pos = self.api.upload_small_bytes(poster_name, img_bytes, pid=dst_cid_nfo)
+                                        dir_names_low.add(poster_name.lower())
+                                        _write_log({
+                                            "phase": "write_poster",
+                                            "cid": dst_cid_nfo,
+                                            "fid": str(u_pos.get("fid") or ""),
+                                            "name": poster_name,
+                                            "size": len(img_bytes),
+                                            "douban_id": nfo_meta.get("douban_id"),
+                                        })
+                                        _fsync_log()
+                                        _notify_touched({dst_cid_nfo})
+                                        emit(f"   [豆瓣海报] 已下载并{u_pos.get('mode', '上传')}: {lead_v.task.dst_rel_dir}/{poster_name}")
+                                except Exception as exc:
+                                    emit(f"   [警告] 下载/上传豆瓣海报失败（已忽略）: {exc}")
+
                 # ---------- P4: 仅对 ok 单元执行洗版淘汰/杂项/去重删除（200/批；洗版删败者前强校验胜者未失败） ----------
                 _check_cancel("P4")
                 p4_items: list[dict[str, Any]] = []
                 for u_idx, dlist in junk_deletes_by_unit.items():
-                    if u_idx in ok_units or (u_idx < len(unit_ops) and unit_ops[u_idx].get("tmdb_id") is None and not unit_video_fids.get(u_idx)):
+                    if u_idx in ok_units or (
+                        u_idx < len(unit_ops)
+                        and unit_ops[u_idx].get("tmdb_id") is None
+                        and unit_ops[u_idx].get("douban_id") is None
+                        and not unit_video_fids.get(u_idx)
+                    ):
                         for it in dlist:
                             w_fid = str(it.get("wash_winner_fid") or "")
                             if it.get("is_wash"):
@@ -1246,6 +1343,7 @@ def apply_saved_115_plan(
     on_cloud_change: Optional[Callable[[set[str]], None]] = None,
     emit: Callable[[str], None] = print,
     run_id_override: str = "",
+    poster_proxy: str = "",
 ) -> dict[str, Any]:
     """加载 plan_115_<run_id>.json 并交由 P115Executor 严格核验执行。"""
     with open(plan_path, "r", encoding="utf-8") as fp:
@@ -1296,6 +1394,7 @@ def apply_saved_115_plan(
         cancel_fn=cancel_fn,
         guard_fn=guard_fn,
         on_cloud_change=on_cloud_change,
+        poster_proxy=poster_proxy,
     )
     done, errs, empty_rm, ops_log = executor(
         unit_ops=units,

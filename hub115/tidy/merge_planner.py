@@ -50,6 +50,7 @@ from .merge_router import (
     collect_involved_emby_mappings,
     discover_organized_works,
     extract_tmdb_id,
+    extract_work_id,
     normalize_qdir_name,
     parse_season_dir_name,
 )
@@ -91,10 +92,19 @@ class TargetWorkRecord:
     folder_name: str
     rel_path: str  # 相对映射根或自定义目标根的路径
     tmdb_id: int
-    tmdb_ns: str = "movie"  # TMDB 命名空间隔离：movie (含电影与演唱会) | tv (剧集)
+    douban_id: Optional[int] = None
+    tmdb_ns: str = "movie"  # 命名空间隔离：movie (含电影与演唱会) | tv (剧集)
     # 相对 work_cid 的子目录映射: "" -> (work_cid, parent_cid, folder_name), "S01/2160p" -> (cid, pid, name)
     subdirs: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     files: list[TargetFileEntry] = field(default_factory=list)
+
+    @property
+    def work_key(self) -> tuple[str, int]:
+        if self.tmdb_id > 0:
+            return ("tmdb", int(self.tmdb_id))
+        if self.douban_id:
+            return ("douban", int(self.douban_id))
+        return ("tmdb", 0)
 
 
 @dataclass
@@ -102,8 +112,8 @@ class TargetIndex:
     mode: str  # emby | folder
     # mapping_name -> {cloud_cid, cloud_path, dir_rel_to_cid}
     roots: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # (mapping_name, tmdb_ns, tmdb_id) -> [TargetWorkRecord, ...]（严格隔离 movie 与 tv 独立编号空间）
-    by_mapping_tmdb: dict[tuple[str, str, int], list[TargetWorkRecord]] = field(default_factory=dict)
+    # (mapping_name, tmdb_ns, work_key) -> [TargetWorkRecord, ...]（严格隔离 movie/tv 与 tmdb/douban 编号空间）
+    by_mapping_tmdb: dict[tuple[str, str, Any], list[TargetWorkRecord]] = field(default_factory=dict)
     # 仅 folder 模式：目标根下的顶层/分类目录相对路径 -> cid
     folder_dirs_by_rel: dict[str, str] = field(default_factory=dict)
     folder_has_typed_layout: bool = False
@@ -123,7 +133,7 @@ _WORK_YEAR_RE = re.compile(r"\((19\d{2}|20\d{2})\)")
 
 def _parse_year_bucket(dir_name: str) -> Optional[tuple[int, int]]:
     s = str(dir_name or "").strip()
-    if not s or extract_tmdb_id(s) is not None:
+    if not s or extract_work_id(s) is not None:
         return None
     m = _YR_SINGLE_RE.match(s)
     if m:
@@ -323,14 +333,16 @@ def _fetch_cloud_target_for_root(
             continue
         rel_str = "/".join(parts)
         dir_rel_to_cid[rel_str] = cid
-        if len(parts) == 1 and extract_tmdb_id(parts[0]) is not None:
+        if len(parts) == 1 and extract_work_id(parts[0]) is not None:
             direct_tmdb_cnt += 1
-        tid = extract_tmdb_id(parts[-1])
-        if tid is None or tid not in needed_tids:
+        wk = extract_work_id(parts[-1])
+        if wk is None or wk not in needed_tids:
             continue
-        # 避免把作品目录内部又含 {tmdb-ID} 的异常子目录误当成独立作品
-        if any(extract_tmdb_id(p) is not None for p in parts[:-1]):
+        # 避免把作品目录内部又含 {tmdb-ID}/{douban-ID} 的异常子目录误当成独立作品
+        if any(extract_work_id(p) is not None for p in parts[:-1]):
             continue
+        tid = wk[1] if wk[0] == "tmdb" else 0
+        did = wk[1] if wk[0] == "douban" else None
 
         # 收集该作品目录的全部后代子目录
         sub_map: dict[str, tuple[str, str, str]] = {"": (cid, by_cid[cid]["pid"], parts[-1])}
@@ -352,6 +364,7 @@ def _fetch_cloud_target_for_root(
                 folder_name=parts[-1],
                 rel_path=rel_str,
                 tmdb_id=tid,
+                douban_id=did,
                 subdirs=sub_map,
             )
         )
@@ -436,13 +449,15 @@ def _build_target_from_cached_snapshot(
             continue
         rel_str = "/".join(parts)
         dir_rel_to_cid[rel_str] = cid
-        if len(parts) == 1 and extract_tmdb_id(parts[0]) is not None:
+        if len(parts) == 1 and extract_work_id(parts[0]) is not None:
             direct_tmdb_cnt += 1
-        tid = extract_tmdb_id(parts[-1])
-        if tid is None or tid not in needed_tids:
+        wk = extract_work_id(parts[-1])
+        if wk is None or wk not in needed_tids:
             continue
-        if any(extract_tmdb_id(p) is not None for p in parts[:-1]):
+        if any(extract_work_id(p) is not None for p in parts[:-1]):
             continue
+        tid = wk[1] if wk[0] == "tmdb" else 0
+        did = wk[1] if wk[0] == "douban" else None
         sub_map: dict[str, tuple[str, str, str]] = {"": (cid, by_cid[cid]["pid"], parts[-1])}
         wr = TargetWorkRecord(
             mapping_name=mapping_name,
@@ -453,6 +468,7 @@ def _build_target_from_cached_snapshot(
             folder_name=parts[-1],
             rel_path=rel_str,
             tmdb_id=tid,
+            douban_id=did,
             subdirs=sub_map,
         )
         owner_by_cid[cid] = (wr, ())
@@ -571,7 +587,7 @@ def build_target_index(
             wr.tmdb_ns = _infer_target_tmdb_ns(
                 wr.rel_path, wr.subdirs, wr.files, is_tv_mapping=None, movie_nm=m_nm, concert_nm=c_nm, series_nm=s_nm
             )
-            idx.by_mapping_tmdb.setdefault(("", wr.tmdb_ns, wr.tmdb_id), []).append(wr)
+            idx.by_mapping_tmdb.setdefault(("", wr.tmdb_ns, wr.work_key), []).append(wr)
         return idx
 
     # ---- Emby 模式：0-API 检索本地 hub115.db (master_dirs + master_files)
@@ -613,7 +629,7 @@ def build_target_index(
                     (db_m.id,),
                 ).fetchall()
                 children: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-                work_candidates: list[tuple[str, str, str, str, int]] = []
+                work_candidates: list[tuple[str, str, str, str, tuple[str, int]]] = []
                 yr_bks: list[tuple[int, int, str, str]] = []
                 for dr in dir_rows:
                     dcid = str(dr["cid"])
@@ -625,12 +641,12 @@ def build_target_index(
                         yb = _parse_year_bucket(dnm)
                         if yb is not None:
                             yr_bks.append((yb[0], yb[1], dnm, dcid))
-                    tid = extract_tmdb_id(dnm)
-                    if tid is not None and tid in all_needed:
-                        # 确保上级路径不含其他 {tmdb-ID}
+                    wk = extract_work_id(dnm)
+                    if wk is not None and wk in all_needed:
+                        # 确保上级路径不含其他作品 ID
                         parts = [p for p in drel.split("/") if p]
-                        if not any(extract_tmdb_id(p) is not None for p in parts[:-1]):
-                            work_candidates.append((dcid, dpid, dnm, drel, tid))
+                        if not any(extract_work_id(p) is not None for p in parts[:-1]):
+                            work_candidates.append((dcid, dpid, dnm, drel, wk))
                 if len(yr_bks) >= 2:
                     idx.year_buckets[mname] = yr_bks
 
@@ -640,7 +656,7 @@ def build_target_index(
                 # 收集命中作品的所有目录 CID，再按 parent_cid 精确点查 master_files（走 idx_files_parent）
                 matched_records: list[TargetWorkRecord] = []
                 parent_cid_owner: dict[str, tuple[TargetWorkRecord, tuple[str, ...]]] = {}
-                for wcid, wpid, wnm, wrel, tid in work_candidates:
+                for wcid, wpid, wnm, wrel, wk in work_candidates:
                     sub_map: dict[str, tuple[str, str, str]] = {"": (wcid, wpid, wnm)}
                     rec = TargetWorkRecord(
                         mapping_name=mname,
@@ -650,7 +666,8 @@ def build_target_index(
                         parent_cid=wpid,
                         folder_name=wnm,
                         rel_path=wrel,
-                        tmdb_id=tid,
+                        tmdb_id=(wk[1] if wk[0] == "tmdb" else 0),
+                        douban_id=(wk[1] if wk[0] == "douban" else None),
                         subdirs=sub_map,
                     )
                     parent_cid_owner[wcid] = (rec, ())
@@ -705,13 +722,13 @@ def build_target_index(
                         concert_nm=defs_e.concert_root_name or "演唱会",
                         series_nm=defs_e.series_root_name or "剧集",
                     )
-                    idx.by_mapping_tmdb.setdefault((mname, rec.tmdb_ns, rec.tmdb_id), []).append(rec)
+                    idx.by_mapping_tmdb.setdefault((mname, rec.tmdb_ns, rec.work_key), []).append(rec)
             else:
                 # 兜底：若某已启用 Emby 映射从未建立本地基线，按需解析其 cloud_cid 并轻扫撞库目录
                 if not root_cid:
                     try:
                         c_raw = str(mcfg.cloud or "").strip()
-                        root_cid = c_raw if c_raw.isdigit() else str(api.resolve_path(c_raw))
+                        root_cid = c_raw if c_raw.isdigit() else str(api.resolve_path_to_cid(c_raw))
                     except Exception as exc:
                         idx.warnings.append(f"映射 {mname} 无法解析云端路径 {mcfg.cloud}: {exc}")
                         continue
@@ -737,7 +754,43 @@ def build_target_index(
                         concert_nm=defs_e.concert_root_name or "演唱会",
                         series_nm=defs_e.series_root_name or "剧集",
                     )
-                    idx.by_mapping_tmdb.setdefault((mname, wr.tmdb_ns, wr.tmdb_id), []).append(wr)
+                    idx.by_mapping_tmdb.setdefault((mname, wr.tmdb_ns, wr.work_key), []).append(wr)
+        # 若配置了无 TMDB 豆瓣电影的独立 115 云端目录（尚未建立 Emby 映射），按需解析其 CID 并建立轻量撞库索引
+        db_cloud = str(eff_cfg.get("douban_movie_target_cloud") or "").strip()
+        douban_needed = {wk for wk in all_needed if wk[0] == "douban"}
+        if db_cloud and douban_needed:
+            try:
+                if db_cloud.isdigit():
+                    db_cid = db_cloud
+                    anc_db = api.get_dir_ancestors(db_cid)
+                    db_path = "/" + "/".join(str(n) for c, n in anc_db if str(c) != "0" and str(n))
+                else:
+                    db_path = "/" + db_cloud.strip("/")
+                    try:
+                        db_cid = str(api.resolve_path_to_cid(db_path))
+                    except Exception:
+                        # 目录尚未在 115 创建时自动逐级幂等创建
+                        db_cid = str(api.ensure_dir(db_path.strip("/"), pid="0"))
+                db_works, db_dir_map, _ = _fetch_cloud_target_for_root(
+                    api,
+                    db_cid,
+                    db_path,
+                    "__douban_cloud__",
+                    douban_needed,
+                    is_tv_hint=False,
+                    cancel_fn=cancel_fn,
+                )
+                idx.roots["__douban_cloud__"] = {
+                    "cloud_cid": db_cid,
+                    "cloud_path": db_path,
+                    "dir_rel_to_cid": db_dir_map,
+                    "is_direct_cloud": True,
+                }
+                for wr in db_works:
+                    wr.tmdb_ns = "movie"
+                    idx.by_mapping_tmdb.setdefault(("__douban_cloud__", "movie", wr.work_key), []).append(wr)
+            except Exception as exc:
+                idx.warnings.append(f"无 TMDB 电影独立目录 {db_cloud} 无法解析/创建: {exc}")
     finally:
         if conn is not None:
             conn.close()
@@ -936,12 +989,12 @@ def build_merge_preview_plan(
             f"忽略非标准项 {len(discovery.skipped)} 个{wrap_txt}"
         )
 
-    # 聚合源目录中可能分布在多个子批次（如 剧集/CHN + batch-series-01/CHN）里的同 (kind, tmdb_id) 作品
-    agg_groups: dict[tuple[str, int], list[SourceWorkUnit]] = defaultdict(list)
-    needed_by_kind: dict[str, set[int]] = {"movie": set(), "concert": set(), "tv": set()}
+    # 聚合源目录中可能分布在多个子批次（如 剧集/CHN + batch-series-01/CHN）里的同 (kind, work_key) 作品
+    agg_groups: dict[tuple[str, tuple[str, int]], list[SourceWorkUnit]] = defaultdict(list)
+    needed_by_kind: dict[str, set[tuple[str, int]]] = {"movie": set(), "concert": set(), "tv": set()}
     for u in discovery.works:
-        agg_groups[(u.media_kind, u.tmdb_id)].append(u)
-        needed_by_kind[u.media_kind].add(u.tmdb_id)
+        agg_groups[(u.media_kind, u.work_key)].append(u)
+        needed_by_kind[u.media_kind].add(u.work_key)
 
     target_idx = build_target_index(
         cfg,
@@ -975,6 +1028,7 @@ def build_merge_preview_plan(
 
     movie_target_mp = str(eff_cfg.get("movie_target_mapping") or "")
     movie_compare_mps = list(eff_cfg.get("movie_compare_mappings") or [])
+    douban_movie_target_mp = str(eff_cfg.get("douban_movie_target_mapping") or "")
     concert_target_mp = str(eff_cfg.get("concert_target_mapping") or "")
     concert_compare_mps = list(eff_cfg.get("concert_compare_mappings") or [])
     series_targets_map = dict(eff_cfg.get("series_target_mappings") or {})
@@ -983,14 +1037,17 @@ def build_merge_preview_plan(
     avail_label_by_name = {x["name"]: (x.get("label") or x["name"]) for x in (eff_cfg.get("available_mappings") or [])}
 
     sorted_keys = sorted(agg_groups.keys(), key=lambda kv: (kv[0], agg_groups[kv][0].folder_name.lower()))
-    for idx_g, (media_kind, tmdb_id) in enumerate(sorted_keys):
+    for idx_g, (media_kind, work_key) in enumerate(sorted_keys):
         if cancel_fn and cancel_fn():
             raise MergeCancelledError("合并预览已取消")
         if progress_fn and (idx_g % 15 == 0 or idx_g + 1 == len(sorted_keys)):
             progress_fn("wash", idx_g + 1, len(sorted_keys), f"洗版规划 {idx_g + 1}/{len(sorted_keys)}…")
 
-        src_units = agg_groups[(media_kind, tmdb_id)]
+        src_units = agg_groups[(media_kind, work_key)]
         primary_src = src_units[0]
+        is_douban_only = (work_key[0] == "douban")
+        tmdb_id = work_key[1] if work_key[0] == "tmdb" else 0
+        douban_id = work_key[1] if work_key[0] == "douban" else primary_src.douban_id
         # 剧集分类取首个非 OTS 分类
         series_cat = ""
         if media_kind == "tv":
@@ -999,7 +1056,17 @@ def build_merge_preview_plan(
 
         # 解析写入目标与参与跨库洗删比对的映射列表
         if mode == "emby":
-            if media_kind == "movie":
+            if media_kind == "movie" and is_douban_only:
+                if douban_movie_target_mp and douban_movie_target_mp in target_idx.roots:
+                    write_mp = douban_movie_target_mp
+                    compare_mps = [write_mp]
+                elif "__douban_cloud__" in target_idx.roots:
+                    write_mp = "__douban_cloud__"
+                    compare_mps = ["__douban_cloud__"]
+                else:
+                    write_mp = movie_target_mp
+                    compare_mps = list(movie_compare_mps)
+            elif media_kind == "movie":
                 write_mp = movie_target_mp
                 compare_mps = list(movie_compare_mps)
             elif media_kind == "concert":
@@ -1032,7 +1099,7 @@ def build_merge_preview_plan(
         tmdb_ns = "tv" if media_kind == "tv" else "movie"
         old_records: list[TargetWorkRecord] = []
         for cmp_mp in compare_mps:
-            for wr in target_idx.by_mapping_tmdb.get((cmp_mp, tmdb_ns, tmdb_id), ()):
+            for wr in target_idx.by_mapping_tmdb.get((cmp_mp, tmdb_ns, work_key), ()):
                 old_records.append(wr)
 
         old_record_by_wcid = {wr.work_cid: wr for wr in old_records}
@@ -1139,7 +1206,7 @@ def build_merge_preview_plan(
                 write_existing_rec = wr
                 break
 
-        dst_mapping_name = write_mp
+        dst_mapping_name = "" if write_mp == "__douban_cloud__" else write_mp
         dst_root_cid = str(write_root_info["cloud_cid"])
         dst_root_path = "/" + str(write_root_info["cloud_path"]).strip("/")
         dst_work_rec: Optional[TargetWorkRecord] = write_existing_rec
@@ -1154,8 +1221,8 @@ def build_merge_preview_plan(
             for wr in old_records:
                 if surviving_old_by_wcid.get(wr.work_cid):
                     dst_work_rec = wr
-                    dst_mapping_name = wr.mapping_name
-                    rinfo = target_idx.roots[dst_mapping_name]
+                    rinfo = target_idx.roots[wr.mapping_name]
+                    dst_mapping_name = "" if wr.mapping_name == "__douban_cloud__" else wr.mapping_name
                     dst_root_cid = str(rinfo["cloud_cid"])
                     dst_root_path = "/" + str(rinfo["cloud_path"]).strip("/")
                     break
@@ -1196,8 +1263,9 @@ def build_merge_preview_plan(
         work_fully_emptied_by_wcid: dict[str, bool] = {}
         for wcid, washed_list in washed_old_by_wcid.items():
             wr = old_record_by_wcid[wcid]
-            if mode == "emby" and wr.mapping_name:
-                involved_delete_mappings.add(wr.mapping_name)
+            eff_wr_mp = "" if wr.mapping_name == "__douban_cloud__" else wr.mapping_name
+            if mode == "emby" and eff_wr_mp:
+                involved_delete_mappings.add(eff_wr_mp)
             washed_fids_in_w = {tf.fid for tf, _, _ in washed_list}
             surv_fids_in_w = surviving_old_by_wcid.get(wcid, set())
             will_receive_new = bool(surviving_src_fids and dst_work_cid == wcid)
@@ -1210,8 +1278,8 @@ def build_merge_preview_plan(
                     "parent_cid": tf.parent_cid,
                     "name": tf.name,
                     "rel_to_work": tf.rel_to_work,
-                    "mapping_name": wr.mapping_name,
-                    "mapping_label": avail_label_by_name.get(wr.mapping_name, wr.mapping_name or "目标目录"),
+                    "mapping_name": eff_wr_mp,
+                    "mapping_label": avail_label_by_name.get(eff_wr_mp, eff_wr_mp or wr.mapping_cloud_path or "目标目录"),
                     "work_cid": wr.work_cid,
                     "work_folder": wr.folder_name,
                     "display_path": f"{wr.mapping_cloud_path.rstrip('/')}/{_join_rel(wr.rel_path, tf.rel_to_work)}",
@@ -1572,6 +1640,60 @@ def build_merge_preview_plan(
                     planned_dst_rel_names.add(ex_key)
                     total_moves += 1
 
+            # 伴随元数据（.nfo 与 poster/fanart/thumb 海报图）：随胜出视频一并迁入目标目录（确保纯豆瓣 NFO + 海报不丢失）
+            _META_IMG_NAMES = {"poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "fanart.jpg", "fanart.png", "thumb.jpg", "thumb.png"}
+            meta_files_in_u = [
+                ot for ot in u.others
+                if ot.name.lower().endswith(".nfo") or ot.name.lower() in _META_IMG_NAMES
+            ]
+            if meta_files_in_u:
+                if surviving_src_fids:
+                    for mf in meta_files_in_u:
+                        m_key = mf.name.lower()
+                        if (len(mf.sha1) == 40 and mf.sha1 in existing_dst_sha1s) or m_key in planned_dst_rel_names:
+                            continue
+                        dst_existing_cid = _lookup_subdir_cid(dst_work_rec, "")
+                        move_ops.append({
+                            "fid": mf.fid,
+                            "src_parent_cid": mf.parent_cid,
+                            "src_name": mf.name,
+                            "src_path": mf.cloud_path,
+                            "dst_mapping": dst_mapping_name,
+                            "dst_root_cid": dst_root_cid,
+                            "dst_root_path": dst_root_path,
+                            "dst_rel_dir": dst_work_rel,
+                            "dst_existing_dir_cid": dst_existing_cid,
+                            "dst_name": mf.name,
+                            "dst_display": f"{dst_root_path.rstrip('/')}/{_join_rel(dst_work_rel, mf.name)}",
+                            "size": mf.size,
+                            "sha1": mf.sha1,
+                            "pickcode": mf.pickcode,
+                            "mtime": mf.mtime,
+                            "file_kind": "meta",
+                        })
+                        planned_dst_rel_names.add(m_key)
+                        total_moves += 1
+                elif source_loser_action == "trash" and washed_src_map:
+                    any_win = next(iter(washed_src_map.values()))[0]
+                    for mf in meta_files_in_u:
+                        src_delete_ops.append({
+                            "fid": mf.fid,
+                            "src_parent_cid": mf.parent_cid,
+                            "name": mf.name,
+                            "src_path": mf.cloud_path,
+                            "size": mf.size,
+                            "sha1": mf.sha1,
+                            "file_kind": "meta",
+                            "reason": "源作品全部视频已被目标库覆盖，清理伴随元数据",
+                            "winner_fid": str(any_win.get("fid") or ""),
+                            "winner_parent_cid": str(any_win.get("parent_cid") or ""),
+                            "winner_origin": str(any_win.get("origin") or ""),
+                            "winner_name": str(any_win.get("name") or ""),
+                            "winner_size": int(any_win.get("size") or 0),
+                            "winner_sha1": str(any_win.get("sha1") or ""),
+                            "winner_mapping": str(any_win.get("mapping_name") or ""),
+                        })
+
         # ---- P1-1 收集可能变空的旧库子目录（硬排除本轮接收新文件的所有目标目录及其祖先，防止 115 异步延迟误删新入库目录）
         protected_move_dst_cids: set[str] = set()
         protected_move_subrels_in_dst: set[str] = set()
@@ -1637,6 +1759,7 @@ def build_merge_preview_plan(
         plan_items.append({
             "idx": len(plan_items),
             "tmdb_id": tmdb_id,
+            "douban_id": douban_id,
             "media_kind": media_kind,
             "series_cat": series_cat,
             "folder_name": dst_work_folder,

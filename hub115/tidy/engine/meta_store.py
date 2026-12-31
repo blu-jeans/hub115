@@ -103,9 +103,35 @@ def _is_safe_alias(txt: Optional[str]) -> bool:
     return len(nk) >= 3
 
 
+_RE_FOLDER_TAG_STRIP = re.compile(
+    r"(?i)\s*(?:\{\s*(?:tmdb|imdb|tvdb|douban)(?:id)?\s*[-=:]\s*[a-z0-9]+\s*\}|\[\s*(?:iso|bdmv)\s*\])"
+)
+_RE_TRAILING_YEAR_PAREN = re.compile(r"\s*[\(（]\s*(\d{4})\s*[\)）]\s*$")
+
+
+def _sanitize_folder_title(raw: str, year: Optional[int] = None) -> str:
+    """剥离误混入片名中的 {tmdb-*}/{imdb-*}/[ISO] 等标签及重复尾部 (年份)，防止拼目录名时二次叠加。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    stripped = _RE_FOLDER_TAG_STRIP.sub("", s).strip()
+    had_tags = stripped != s
+    if had_tags:
+        s = stripped
+    m_yr = _RE_TRAILING_YEAR_PAREN.search(s)
+    if m_yr:
+        y_val = int(m_yr.group(1))
+        if had_tags or (year is not None and y_val == int(year)):
+            cand = s[: m_yr.start()].strip()
+            if cand:
+                s = cand
+    return s
+
+
 def _build_folder_name_inline(title_best: str, year: Optional[int], tmdb_id: int, is_tv: bool) -> str:
-    clean_t = strip_season_title(title_best) if is_tv else title_best
-    clean_t = (clean_t or title_best or f"TMDB-{tmdb_id}").strip()
+    base_t = _sanitize_folder_title(title_best, year=year) or title_best
+    clean_t = strip_season_title(base_t) if is_tv else base_t
+    clean_t = (clean_t or base_t or f"TMDB-{tmdb_id}").strip()
     raw = f"{clean_t} ({year}) {{tmdb-{tmdb_id}}}" if year else f"{clean_t} {{tmdb-{tmdb_id}}}"
     return safe_name(raw)
 
@@ -534,7 +560,9 @@ class MetaStore:
                 if wrow[0]:
                     out["series_category"] = str(wrow[0]).strip().upper()
                 if wrow[1]:
-                    out["title_override"] = str(wrow[1]).strip()
+                    cleaned_ov = _sanitize_folder_title(str(wrow[1]).strip())
+                    if cleaned_ov:
+                        out["title_override"] = cleaned_ov
                 if wrow[2] is not None:
                     out["year_override"] = int(wrow[2])
             if sha1:

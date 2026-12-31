@@ -14,10 +14,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -56,6 +58,18 @@ _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _STATUS_TTL = 30.0
 _OUTBOX_LOCK = threading.Lock()
+
+OFFICIAL_METADB_MANIFEST_URL = "https://github.com/blu-jeans/hub115/releases/download/metadb-v2/manifest.json"
+OFFICIAL_METADB_RELEASE_URL = "https://github.com/blu-jeans/hub115/releases/tag/metadb-v2"
+_UPD_CACHE_TTL_SEC = 6 * 3600
+_UPD_FAIL_COOLDOWN_SEC = 60.0
+_UPD_MAX_MANIFEST_BYTES = 512 * 1024
+_UPD_LOCK = threading.Lock()
+_UPD_MEM_CACHE: dict[str, dict[str, Any]] = {}
+_UPD_LAST_ERR: dict[str, str] = {}
+_UPD_FAIL_AT: dict[str, float] = {}
+_UPD_GEN = 0
+_RE_ISO_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
 def _now_iso() -> str:
@@ -451,7 +465,7 @@ def prune_old_managed_versions(
     keep_files: set[str],
     max_extra_backups: int = 1,
 ) -> list[str]:
-    """保留活动版本 + 最多 max_extra_backups 份历史公共包（永不删除 ctmdb_local.sqlite）。"""
+    """按数据集角色（元数据包 / 指纹包）各自保留活动版本 + 最多 max_extra_backups 份历史公共包（永不删除 ctmdb_local.sqlite）。"""
     paths = get_tidy_paths(cfg, ensure=True)
     m = _read_manifest(paths.manifest_path)
     always_keep = set(keep_files) | {DEFAULT_LOCAL_FILENAME}
@@ -464,12 +478,16 @@ def prune_old_managed_versions(
         reverse=True,
     )
     removed: list[str] = []
-    backups_kept = 0
+    backups_kept_by_role: dict[str, int] = {}
+    versions = m.get("versions") or {}
     for p in files:
         if p.name in always_keep:
             continue
-        if backups_kept < max_extra_backups:
-            backups_kept += 1
+        meta = versions.get(p.name) or {}
+        role = str(meta.get("role") or (ROLE_PUBLIC_FP if p.name.startswith("ctmdb_fp") else ROLE_PUBLIC_META))
+        kept = backups_kept_by_role.get(role, 0)
+        if kept < max_extra_backups:
+            backups_kept_by_role[role] = kept + 1
             continue
         try:
             p.unlink()
@@ -477,13 +495,106 @@ def prune_old_managed_versions(
                 wp = Path(str(p) + suf)
                 if wp.exists():
                     wp.unlink()
-            m["versions"].pop(p.name, None)
+            versions.pop(p.name, None)
             removed.append(p.name)
         except OSError:
             pass
     if removed:
         _write_manifest(paths.manifest_path, m)
     return removed
+
+
+def migrate_external_local_overlay_if_needed(
+    cfg: HubConfig,
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """
+    当用户从自有本地目录（mode=external）切入托管模式（mode=managed）时，
+    若原目录存在含沉淀记录的 ctmdb_local.sqlite 且托管目录尚无本机沉淀，则使用 SQLite 在线备份
+    无损复制到托管目录（原文件不删除、不修改），避免已有整理成果在切换模式后“失联”。
+    """
+    res: dict[str, Any] = {"migrated": False, "skipped_reason": "", "counts": {}}
+    if (cfg.tidy.metadb.mode or "").strip().lower() != "external":
+        return res
+    ext_raw = (cfg.tidy.metadb.external_path or "").strip()
+    if not ext_raw:
+        return res
+    ext_layout = resolve_metadb_layout(ext_raw)
+    if ext_layout.schema_family != "v2" or not ext_layout.local_path or not os.path.isfile(ext_layout.local_path):
+        return res
+
+    paths = get_tidy_paths(cfg, ensure=True)
+    src_local = Path(ext_layout.local_path)
+    dst_local = paths.local_metadb_path
+    try:
+        if src_local.resolve() == dst_local.resolve():
+            return res
+    except OSError:
+        pass
+
+    try:
+        src_info = _verify_single_sqlite(src_local, run_quick_check=False, require_no_triggers=False)
+    except Exception:
+        return res
+    src_c = src_info.get("counts") or {}
+    src_total = int(src_c.get("local_overrides") or 0) + int(src_c.get("local_sha1") or 0) + int(src_c.get("live_aliases") or 0)
+    if src_total <= 0:
+        res["skipped_reason"] = "external_local_empty"
+        return res
+
+    if dst_local.is_file():
+        try:
+            dst_info = _verify_single_sqlite(dst_local, run_quick_check=False, require_no_triggers=False)
+            dst_c = dst_info.get("counts") or {}
+            dst_total = int(dst_c.get("local_overrides") or 0) + int(dst_c.get("local_sha1") or 0) + int(dst_c.get("live_aliases") or 0)
+            if dst_total > 0:
+                res["skipped_reason"] = "managed_local_nonempty"
+                log(
+                    f"[本机叠加层保护] 托管目录已有 {dst_total:,} 条本机沉淀，已保留现有托管层未覆盖；"
+                    f"原目录 {src_local} 亦完整保留"
+                )
+                return res
+        except Exception:
+            pass
+
+    tmp_dst = dst_local.with_suffix(".sqlite.migrate.tmp")
+    try:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        src_conn, _ = open_sqlite_ro_safe(src_local)
+        try:
+            with contextlib.closing(sqlite3.connect(str(tmp_dst), timeout=30)) as dst_conn:
+                dst_conn.execute("PRAGMA trusted_schema=OFF;")
+                dst_conn.execute("PRAGMA journal_mode=DELETE;")
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+        finally:
+            src_conn.close()
+        _verify_single_sqlite(tmp_dst, run_quick_check=False, require_no_triggers=True)
+        os.replace(tmp_dst, dst_local)
+        ensure_local_overlay_file(dst_local)
+        res["migrated"] = True
+        res["counts"] = {
+            "local_overrides": int(src_c.get("local_overrides") or 0),
+            "local_sha1": int(src_c.get("local_sha1") or 0),
+            "live_aliases": int(src_c.get("live_aliases") or 0),
+        }
+        log(
+            f"[本机叠加层无损迁移] 已将原目录本机沉淀（覆盖 {res['counts']['local_overrides']:,} / "
+            f"指纹 {res['counts']['local_sha1']:,} / 活别名 {res['counts']['live_aliases']:,}）"
+            f"安全复制到托管目录 ctmdb_local.sqlite（原文件完整保留）"
+        )
+        return res
+    except Exception as exc:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
+        log(f"[本机叠加层提示] 复制原目录 ctmdb_local.sqlite 失败（原文件未受影响）: {exc}")
+        res["skipped_reason"] = f"error:{exc}"
+        return res
 
 
 def list_metadb_candidates(cfg: HubConfig) -> dict[str, Any]:
@@ -666,6 +777,9 @@ def metadb_status(cfg: HubConfig, *, force: bool = False) -> dict[str, Any]:
             "public_sha1": 0,
         },
         "fingerprint": "",
+        "local_fingerprint": "",
+        "public_meta_info": {},
+        "public_fp_info": {},
         "warnings": [],
         "error": "",
     }
@@ -730,6 +844,17 @@ def metadb_status(cfg: HubConfig, *, force: bool = False) -> dict[str, Any]:
                     agg_counts["aliases"] += im["counts"]["aliases"]
                     warnings.extend(im["warnings"])
                     fp_parts.append(im["fingerprint"])
+                    bi_m = im.get("build_info") or {}
+                    m_sha_gz = str((manifest.get(cfg.tidy.metadb.managed_file) or {}).get("sha256") or "") if mode == "managed" else ""
+                    out["public_meta_info"] = {
+                        "dataset_id": str(bi_m.get("dataset_id") or ""),
+                        "built_at": str(bi_m.get("built_at") or ""),
+                        "content_sha256": str(bi_m.get("content_sha256") or ""),
+                        "gz_sha256": m_sha_gz,
+                        "schema_version": str(bi_m.get("schema_version") or ""),
+                        "size": int(im["size"]),
+                        "master_count": int(im["counts"]["master"]),
+                    }
                     layers.append("元数据")
 
                 if layout.fp_path and os.path.isfile(layout.fp_path):
@@ -740,11 +865,23 @@ def metadb_status(cfg: HubConfig, *, force: bool = False) -> dict[str, Any]:
                     agg_counts["sha1"] += ifp["counts"]["sha1"]
                     warnings.extend(ifp["warnings"])
                     fp_parts.append(ifp["fingerprint"])
+                    bi_f = ifp.get("build_info") or {}
+                    f_sha_gz = str((manifest.get(cfg.tidy.metadb.managed_fp_file) or {}).get("sha256") or "") if mode == "managed" else ""
+                    out["public_fp_info"] = {
+                        "dataset_id": str(bi_f.get("dataset_id") or ""),
+                        "built_at": str(bi_f.get("built_at") or ""),
+                        "content_sha256": str(bi_f.get("content_sha256") or ""),
+                        "gz_sha256": f_sha_gz,
+                        "schema_version": str(bi_f.get("schema_version") or ""),
+                        "size": int(ifp["size"]),
+                        "fp_count": int(ifp["counts"]["public_sha1"]),
+                    }
                     layers.append("指纹包")
 
                 if layout.local_path and os.path.isfile(layout.local_path):
                     iloc = _verify_single_sqlite(Path(layout.local_path), run_quick_check=False, require_no_triggers=False)
                     out["has_local"] = True
+                    out["local_fingerprint"] = str(iloc.get("fingerprint") or "")
                     tot_size += iloc["size"]
                     agg_counts["local_overrides"] += iloc["counts"]["local_overrides"]
                     agg_counts["local_sha1"] += iloc["counts"]["local_sha1"]
@@ -1051,3 +1188,494 @@ def _apply_outbox_event(
         )
         return True
     return False
+
+
+# =====================================================================
+# 公开离线元数据库（MetaDB v2）在线版本检测（基于 manifest.json，零 API 限流）
+# =====================================================================
+
+def _parse_iso_ts(val: str, fallback_text: str = "") -> Optional[float]:
+    s = str(val or "").strip()
+    if s:
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    for cand in (val, fallback_text):
+        m = _RE_ISO_DATE.search(str(cand or ""))
+        if m:
+            try:
+                return datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+    return None
+
+
+def _date_label(val: str, fallback_text: str = "") -> str:
+    for cand in (val, fallback_text):
+        m = _RE_ISO_DATE.search(str(cand or ""))
+        if m:
+            return m.group(1)
+    return str(fallback_text or val or "").strip()
+
+
+def _manifest_url_for(cfg: HubConfig) -> str:
+    raw = str(getattr(cfg.tidy.metadb, "manifest_url", "") or "").strip()
+    return raw if raw else OFFICIAL_METADB_MANIFEST_URL
+
+
+def _release_page_url_for(manifest_url: str, manifest_data: dict[str, Any]) -> str:
+    ru = str(manifest_data.get("release_url") or "").strip()
+    if ru.startswith(("http://", "https://")):
+        return ru
+    if manifest_url == OFFICIAL_METADB_MANIFEST_URL:
+        return OFFICIAL_METADB_RELEASE_URL
+    m = re.match(r"^(https?://github\.com/[^/]+/[^/]+)/releases/download/([^/]+)/", manifest_url)
+    if m:
+        return f"{m.group(1)}/releases/tag/{m.group(2)}"
+    return OFFICIAL_METADB_RELEASE_URL
+
+
+def _candidate_update_proxies(cfg: HubConfig) -> list[str]:
+    out: list[str] = []
+    tidy_px = str(getattr(cfg.tidy, "proxy", "") or "").strip()
+    sys_px = str(getattr(cfg.proxy, "proxy_url", "") or "").strip()
+    order = [tidy_px, "", sys_px] if tidy_px else ["", sys_px]
+    for item in order:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _read_json_via_importer(
+    url: str,
+    *,
+    allow_private: bool,
+    proxy_url: str,
+    accept: str = "*/*",
+    timeout: float = 12.0,
+) -> tuple[Any, str]:
+    from .importer import _open_import_response
+
+    conn, resp, final_url = _open_import_response(
+        url,
+        allow_private=allow_private,
+        proxy_url=proxy_url,
+        timeout=timeout,
+        accept=accept,
+    )
+    try:
+        buf = bytearray()
+        while True:
+            chunk = resp.read(32768)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _UPD_MAX_MANIFEST_BYTES:
+                raise TidyError("远端清单响应体积超过 512 KiB 上限", status=502)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return json.loads(buf.decode("utf-8")), final_url
+
+
+def _manifest_from_github_release_api(rel: dict[str, Any], manifest_url: str) -> dict[str, Any]:
+    """当 release-assets.githubusercontent.com 被本地 DNS 污染无法直拉 manifest.json 时，降级从 GitHub Releases API 组装标准清单。"""
+    assets = rel.get("assets") or []
+    artifacts: list[dict[str, Any]] = []
+    rel_dates: list[str] = []
+
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        nm = str(a.get("name") or "").strip()
+        low = nm.lower()
+        if not low.endswith((".sqlite.gz", ".sqlite.xz", ".sqlite.zip", ".sqlite")):
+            continue
+        if low.startswith("ctmdb_fp"):
+            role = ROLE_PUBLIC_FP
+        elif low.startswith("ctmdb"):
+            role = ROLE_PUBLIC_META
+        else:
+            continue
+        dt_lbl = _date_label(nm, str(a.get("updated_at") or rel.get("published_at") or ""))
+        if dt_lbl:
+            rel_dates.append(dt_lbl)
+        digest_raw = str(a.get("digest") or "").strip()
+        gz_sha = digest_raw.split(":", 1)[1].strip().lower() if digest_raw.lower().startswith("sha256:") else ""
+        ds_id = f"ctmdb-{dt_lbl}" if dt_lbl else nm.split(".", 1)[0]
+        artifacts.append({
+            "role": role,
+            "file": nm,
+            "download_url": str(a.get("browser_download_url") or "").strip(),
+            "gz_bytes": int(a.get("size") or 0),
+            "gz_sha256": gz_sha,
+            "raw_bytes": 0,
+            "schema_version": SCHEMA_VERSION_V2,
+            "dataset_id": ds_id,
+            "built_at": str(a.get("updated_at") or rel.get("published_at") or ""),
+            "content_sha256": "",
+        })
+
+    if not artifacts:
+        raise TidyError("GitHub Release 中未找到有效 MetaDB v2 资产文件", status=502)
+
+    rel_tag = max(rel_dates) if rel_dates else _date_label(str(rel.get("name") or ""), str(rel.get("published_at") or ""))
+    return {
+        "schema_version": SCHEMA_VERSION_V2,
+        "release_tag": rel_tag,
+        "generated_at": str(rel.get("published_at") or ""),
+        "release_url": str(rel.get("html_url") or OFFICIAL_METADB_RELEASE_URL),
+        "artifacts": artifacts,
+        "_manifest_url": manifest_url,
+        "_source": "github_release_api",
+        "_checked_at": int(time.time()),
+    }
+
+
+def _fetch_remote_manifest_json(cfg: HubConfig, manifest_url: str) -> dict[str, Any]:
+    last_exc: Optional[Exception] = None
+    allow_priv = bool(cfg.tidy.metadb.allow_private_urls)
+    proxies = _candidate_update_proxies(cfg)
+
+    # 通道 1（首选，零 API 限流）：直接拉取 manifest.json
+    for px in proxies:
+        try:
+            data, final_url = _read_json_via_importer(
+                manifest_url,
+                allow_private=allow_priv,
+                proxy_url=px,
+                timeout=10.0,
+            )
+            if not isinstance(data, dict) or not isinstance(data.get("artifacts"), list):
+                raise TidyError("远端 manifest.json 格式异常（缺少 artifacts 列表）", status=502)
+            data["_manifest_url"] = manifest_url
+            data["_final_url"] = final_url
+            data["_source"] = "manifest_json"
+            data["_checked_at"] = int(time.time())
+            return data
+        except Exception as exc:
+            last_exc = exc
+
+    # 通道 2（自动降级）：若 release-assets.githubusercontent.com 受 DNS 污染，回退 GitHub Releases API 读取资产与 sha256 digest
+    m_gh = re.match(r"^https?://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/[^/]+$", manifest_url)
+    if m_gh:
+        api_url = f"https://api.github.com/repos/{m_gh.group(1)}/releases/tags/{m_gh.group(2)}"
+        for px in proxies:
+            try:
+                rel, _ = _read_json_via_importer(
+                    api_url,
+                    allow_private=allow_priv,
+                    proxy_url=px,
+                    accept="application/vnd.github+json",
+                    timeout=10.0,
+                )
+                if isinstance(rel, dict) and isinstance(rel.get("assets"), list):
+                    return _manifest_from_github_release_api(rel, manifest_url)
+            except Exception as exc_api:
+                last_exc = exc_api
+
+    raise TidyError(f"拉取远端离线库清单失败: {last_exc}", status=502)
+
+
+def _update_cache_path(cfg: HubConfig) -> Path:
+    paths = get_tidy_paths(cfg, ensure=True)
+    return paths.cache_dir / "metadb_update_check.json"
+
+
+def _load_cached_remote_manifest(cfg: HubConfig, manifest_url: str) -> Optional[dict[str, Any]]:
+    hit = _UPD_MEM_CACHE.get(manifest_url)
+    if hit is not None:
+        return hit
+    p = _update_cache_path(cfg)
+    if not p.is_file():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and str(d.get("_manifest_url") or OFFICIAL_METADB_MANIFEST_URL) == manifest_url:
+            if isinstance(d.get("artifacts"), list):
+                _UPD_MEM_CACHE[manifest_url] = d
+                return d
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_remote_manifest(cfg: HubConfig, manifest_url: str, data: dict[str, Any]) -> None:
+    _UPD_MEM_CACHE[manifest_url] = data
+    try:
+        p = _update_cache_path(cfg)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _resolve_artifact_download_url(manifest_url: str, art: dict[str, Any]) -> str:
+    explicit = str(art.get("download_url") or art.get("url") or "").strip()
+    if explicit.startswith(("http://", "https://")):
+        return explicit
+    fname = str(art.get("file") or "").strip().lstrip("/")
+    if not fname:
+        return ""
+    base = manifest_url.rsplit("/", 1)[0] + "/"
+    return urllib.parse.urljoin(base, fname)
+
+
+def _compare_metadb_artifact(
+    role: str,
+    local_info: dict[str, Any],
+    remote_art: Optional[dict[str, Any]],
+    *,
+    manifest_url: str,
+    release_tag: str,
+    installed: bool,
+    is_v1: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "role": role,
+        "available": bool(remote_art),
+        "installed": bool(installed),
+        "has_update": False,
+        "state": "unavailable",
+        "local_dataset_id": str(local_info.get("dataset_id") or ""),
+        "local_built_at": str(local_info.get("built_at") or ""),
+        "local_date": _date_label(str(local_info.get("built_at") or ""), str(local_info.get("dataset_id") or "")),
+        "local_content_sha256": str(local_info.get("content_sha256") or ""),
+        "remote_dataset_id": "",
+        "remote_built_at": "",
+        "remote_date": "",
+        "remote_content_sha256": "",
+        "file": "",
+        "download_url": "",
+        "gz_sha256": "",
+        "gz_bytes": 0,
+        "raw_bytes": 0,
+    }
+    if not remote_art:
+        return out
+
+    rem_dsid = str(remote_art.get("dataset_id") or "").strip()
+    rem_built = str(remote_art.get("built_at") or "").strip()
+    rem_sha = str(remote_art.get("content_sha256") or "").strip().lower()
+    out["remote_dataset_id"] = rem_dsid
+    out["remote_built_at"] = rem_built
+    out["remote_date"] = _date_label(rem_built, rem_dsid or release_tag)
+    out["remote_content_sha256"] = rem_sha
+    out["file"] = str(remote_art.get("file") or "").strip()
+    out["download_url"] = _resolve_artifact_download_url(manifest_url, remote_art)
+    out["gz_sha256"] = str(remote_art.get("gz_sha256") or "").strip().lower()
+    out["gz_bytes"] = int(remote_art.get("gz_bytes") or 0)
+    out["raw_bytes"] = int(remote_art.get("raw_bytes") or 0)
+
+    if is_v1 and role == ROLE_PUBLIC_META:
+        out["has_update"] = True
+        out["state"] = "v1_upgrade"
+        return out
+
+    if not installed:
+        out["has_update"] = False
+        out["state"] = "not_installed"
+        return out
+
+    loc_sha = str(local_info.get("content_sha256") or "").strip().lower()
+    loc_gz = str(local_info.get("gz_sha256") or "").strip().lower()
+    rem_gz = out["gz_sha256"]
+    if (loc_sha and rem_sha and loc_sha == rem_sha) or (loc_gz and rem_gz and loc_gz == rem_gz):
+        out["has_update"] = False
+        out["state"] = "up_to_date"
+        return out
+
+    # 当远端来自 GitHub Releases API 降级通道（缺少 content_sha256）时，按发布日期 (YYYY-MM-DD) 比较，避免资产上传时间晚于构建时间几小时造成误报
+    if not rem_sha:
+        rem_d = out["remote_date"]
+        loc_d = out["local_date"]
+        if rem_d and loc_d:
+            if rem_d > loc_d:
+                out["has_update"] = True
+                out["state"] = "update_available"
+            elif rem_d < loc_d:
+                out["has_update"] = False
+                out["state"] = "local_newer"
+            else:
+                diff_gz = bool(loc_gz and rem_gz and loc_gz != rem_gz)
+                out["has_update"] = diff_gz
+                out["state"] = "update_available" if diff_gz else "up_to_date"
+            return out
+
+    rem_ts = _parse_iso_ts(rem_built, rem_dsid or release_tag)
+    loc_ts = _parse_iso_ts(str(local_info.get("built_at") or ""), str(local_info.get("dataset_id") or ""))
+    if rem_ts is not None and loc_ts is not None:
+        if rem_ts > loc_ts:
+            out["has_update"] = True
+            out["state"] = "update_available"
+        elif rem_ts < loc_ts:
+            out["has_update"] = False
+            out["state"] = "local_newer"
+        else:
+            diff_sha = bool(loc_sha and rem_sha and loc_sha != rem_sha)
+            out["has_update"] = diff_sha
+            out["state"] = "update_available" if diff_sha else "up_to_date"
+        return out
+
+    if rem_ts is not None and loc_ts is None:
+        diff = bool(rem_sha and loc_sha != rem_sha) or bool(rem_dsid and rem_dsid != out["local_dataset_id"])
+        out["has_update"] = diff
+        out["state"] = "update_available" if diff else "up_to_date"
+        return out
+
+    out["has_update"] = False
+    out["state"] = "up_to_date"
+    return out
+
+
+def check_metadb_update(
+    cfg: HubConfig,
+    *,
+    force: bool = False,
+    local_only: bool = False,
+) -> dict[str, Any]:
+    """
+    检查远端 MetaDB v2 官方清单（manifest.json）并与当前生效离线库比对：
+      - 零 GitHub API 限流（直接读取 Release 资产 manifest.json）
+      - 6 小时持久化缓存 + 60 秒失败冷却 + 单飞合并
+      - 精准识别元数据包 / 指纹包各自版本与 content_sha256，本地比线上更新时绝不误报
+    """
+    global _UPD_GEN
+    manifest_url = _manifest_url_for(cfg)
+    mdb = metadb_status(cfg, force=force)
+    cached = _load_cached_remote_manifest(cfg, manifest_url)
+    check_err = _UPD_LAST_ERR.get(manifest_url, "")
+
+    if not local_only:
+        need_fetch = force
+        if not need_fetch:
+            now_s = time.time()
+            if cached is None or (now_s - int(cached.get("_checked_at") or 0)) >= _UPD_CACHE_TTL_SEC:
+                fail_at = _UPD_FAIL_AT.get(manifest_url)
+                if fail_at is None or (time.monotonic() - fail_at) >= _UPD_FAIL_COOLDOWN_SEC:
+                    need_fetch = True
+        if need_fetch:
+            gen = _UPD_GEN
+            acquired = _UPD_LOCK.acquire(blocking=force or cached is None)
+            if acquired:
+                try:
+                    if _UPD_GEN == gen:
+                        try:
+                            fresh = _fetch_remote_manifest_json(cfg, manifest_url)
+                            _save_cached_remote_manifest(cfg, manifest_url, fresh)
+                            cached = fresh
+                            _UPD_LAST_ERR[manifest_url] = ""
+                            _UPD_FAIL_AT.pop(manifest_url, None)
+                            check_err = ""
+                        except Exception as exc:
+                            check_err = str(exc)[:240]
+                            _UPD_LAST_ERR[manifest_url] = check_err
+                            _UPD_FAIL_AT[manifest_url] = time.monotonic()
+                        _UPD_GEN += 1
+                    else:
+                        cached = _load_cached_remote_manifest(cfg, manifest_url)
+                        check_err = _UPD_LAST_ERR.get(manifest_url, "")
+                finally:
+                    _UPD_LOCK.release()
+
+    remote = cached or {}
+    release_tag = str(remote.get("release_tag") or "").strip()
+    generated_at = str(remote.get("generated_at") or "").strip()
+    schema_version = str(remote.get("schema_version") or "2.0").strip()
+    notes = str(remote.get("notes") or remote.get("changelog") or "").strip()
+    checked_at = int(remote.get("_checked_at") or 0)
+    release_url = _release_page_url_for(manifest_url, remote)
+
+    art_map: dict[str, dict[str, Any]] = {}
+    for a in (remote.get("artifacts") or []):
+        if isinstance(a, dict) and a.get("role"):
+            art_map[str(a["role"]).strip()] = a
+
+    is_v1 = mdb.get("schema_family") == "v1"
+    meta_out = _compare_metadb_artifact(
+        ROLE_PUBLIC_META,
+        mdb.get("public_meta_info") or {},
+        art_map.get(ROLE_PUBLIC_META),
+        manifest_url=manifest_url,
+        release_tag=release_tag,
+        installed=bool(mdb.get("has_public_meta") and not is_v1),
+        is_v1=is_v1,
+    )
+    fp_out = _compare_metadb_artifact(
+        ROLE_PUBLIC_FP,
+        mdb.get("public_fp_info") or {},
+        art_map.get(ROLE_PUBLIC_FP),
+        manifest_url=manifest_url,
+        release_tag=release_tag,
+        installed=bool(mdb.get("has_public_fp")),
+        is_v1=False,
+    )
+
+    mode = str(mdb.get("mode") or "off")
+    if mode == "off":
+        has_update = False
+    elif is_v1:
+        has_update = bool(meta_out["available"])
+    elif mode in ("managed", "external") and mdb.get("ready"):
+        has_update = bool(meta_out["has_update"] or fp_out["has_update"])
+    else:
+        has_update = False
+
+    upd_parts: list[str] = []
+    if is_v1 and meta_out["available"]:
+        upd_parts.append("建议从 v1.x 升级至 MetaDB v2")
+    else:
+        if meta_out["has_update"]:
+            upd_parts.append("核心元数据包")
+        if fp_out["has_update"]:
+            upd_parts.append("文件指纹包")
+    if has_update:
+        if is_v1:
+            summary = f"发现 MetaDB v2 公开离线库 ({release_tag or meta_out['remote_date']})，建议升级以启用本机叠加层"
+        else:
+            summary = f"发现新版离线元数据库 ({release_tag or meta_out['remote_date'] or fp_out['remote_date']})：{'、'.join(upd_parts)}可更新"
+    elif checked_at > 0 and not check_err:
+        summary = f"官方公开库已是最新 ({release_tag or meta_out['remote_date'] or 'v2.0'})"
+    else:
+        summary = ""
+
+    loc_c = mdb.get("counts") or {}
+    local_has_data = bool(
+        int(loc_c.get("local_overrides") or 0)
+        + int(loc_c.get("local_sha1") or 0)
+        + int(loc_c.get("live_aliases") or 0)
+    )
+
+    return {
+        "ok": True,
+        "checked_at": checked_at,
+        "check_error": check_err,
+        "manifest_url": manifest_url,
+        "release_url": release_url,
+        "release_tag": release_tag,
+        "schema_version": schema_version,
+        "generated_at": generated_at,
+        "notes": notes[:1200],
+        "has_update": has_update,
+        "update_summary": summary,
+        "local_mode": mode,
+        "local_schema_family": str(mdb.get("schema_family") or ""),
+        "local_external_path": str(mdb.get("external_path") or ""),
+        "local_has_data": local_has_data,
+        "local_counts": {
+            "local_overrides": int(loc_c.get("local_overrides") or 0),
+            "local_sha1": int(loc_c.get("local_sha1") or 0),
+            "live_aliases": int(loc_c.get("live_aliases") or 0),
+        },
+        "meta": meta_out,
+        "fp": fp_out,
+    }

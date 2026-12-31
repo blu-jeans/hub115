@@ -1248,12 +1248,29 @@ class P115SubtreeCache:
 
     # ------------------------------------------------------------ 装载 / 入库
 
-    def put_loaded_snapshot(self, root_cid: str, snap: P115SubtreeSnapshot) -> P115SubtreeSnapshot:
+    @staticmethod
+    def _tree_covers_durability(parent_ttl: float, child_ttl: float) -> bool:
+        """判断父树的持久级别是否至少不低于子树：永久(0)覆盖一切；临时父树绝不能驱逐永久或更长效子树。"""
+        p = max(0.0, float(parent_ttl))
+        c = max(0.0, float(child_ttl))
+        if p == 0.0:
+            return True
+        return c > 0.0 and p >= c
+
+    def put_loaded_snapshot(
+        self,
+        root_cid: str,
+        snap: P115SubtreeSnapshot,
+        *,
+        allow_under_parent: bool = False,
+    ) -> P115SubtreeSnapshot:
         """
         装载磁盘快照到内存（带版本校验，防旧盘覆写新内存）：
           - 内存已有同根树：保留内存版本（内存永远不旧于其落盘版本），返回内存树；
-          - 内存已有覆盖该根的父树：返回父树，不重复装载子树；
-          - 内存中被该快照覆盖的子树若比快照更新（modified_at 更晚），先把子树内容嫁接进快照再淘汰子树。
+          - 内存已有覆盖该根且持久级别不低于它的父树（非 allow_under_parent）：返回父树，不重复装载子树；
+            若内存父树仅是临时缓存（ttl>0）而磁盘快照为永久/更长效，或写前要求强制装载（allow_under_parent=True），
+            两者并存于内存，确保后续写回放/对账同步更新持久快照并落盘；
+          - 内存中被该快照覆盖且持久级别不高于它的子树若比快照更新（modified_at 更晚），先嫁接再淘汰。
         """
         rcid = str(root_cid or "").strip()
         if not rcid or rcid == "0":
@@ -1268,12 +1285,15 @@ class P115SubtreeCache:
             if parent_root and parent_root != rcid:
                 parent = self._trees.get(parent_root)
                 if parent is not None and not parent.is_expired() and rcid in parent.folder_ids:
-                    return parent
+                    if not allow_under_parent and self._tree_covers_durability(parent.ttl, snap.ttl):
+                        return parent
             for old_root in list(self._trees.keys()):
                 if old_root == rcid:
                     self._evict_locked(old_root)
                 elif old_root in snap.folder_ids:
                     child = self._trees[old_root]
+                    if not self._tree_covers_durability(snap.ttl, child.ttl):
+                        continue
                     if child.modified_at > snap.modified_at:
                         grafts.append(child)
                     self._evict_locked(old_root)
@@ -1506,10 +1526,13 @@ class P115SubtreeCache:
                         self._reindex_tree_locked(root_cid)
                         modified_map[root_cid] = tree
 
-            # 4) 已被完整移植进父树的独立子树根：从内存移除（其内容已由父树承载）
+            # 4) 已被完整移植进更持久父树的独立子树根：从内存移除（临时父树不淘汰永久/更长效子树）
             for mroot in moved_tree_roots:
-                if mroot in self._trees and any(
-                    mroot in t.folder_ids for r, t in self._trees.items() if r != mroot
+                mtree = self._trees.get(mroot)
+                if mtree is not None and any(
+                    mroot in t.folder_ids and self._tree_covers_durability(t.ttl, mtree.ttl)
+                    for r, t in self._trees.items()
+                    if r != mroot
                 ):
                     self._evict_locked(mroot)
                     modified_map.pop(mroot, None)
@@ -1777,10 +1800,15 @@ class P115SubtreeCache:
                     self._log(
                         f"[hub115-cache] 建树期间发生 {len(log)} 处写入，其中 {len(hits)} 处与新树相交，已标脏待对账 (root={root_cid})"
                     )
-            # 若存在被新树完全覆盖的旧子树（含同根旧树），先淘汰避免冗余占内存
+            # 仅淘汰同根旧树，或被新树完全覆盖且持久级别不高于新树的旧子树；
+            # 绝不允许临时父树（ttl>0）淘汰永久/更长效子缓存（ttl=0），防止写操作漏修补持久子快照
             for old_root in list(self._trees.keys()):
-                if old_root == root_cid or old_root in snap.folder_ids:
+                if old_root == root_cid:
                     self._evict_locked(old_root)
+                elif old_root in snap.folder_ids:
+                    old_t = self._trees[old_root]
+                    if self._tree_covers_durability(snap.ttl, old_t.ttl):
+                        self._evict_locked(old_root)
             self._trees[root_cid] = snap
             self._trees.move_to_end(root_cid)
             self._reindex_tree_locked(root_cid)

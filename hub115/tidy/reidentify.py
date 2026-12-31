@@ -22,11 +22,13 @@ from ..drive.service import DriveConflictError, DriveError
 from .engine.meta_store import MetaStore
 from .engine.online_api import TMDBClient
 from .engine.parser import (
+    INTERNAL_DIR_RE,
     SUB_EXTS,
     VIDEO_EXTS,
     build_queries,
     detect_quality,
     is_extra,
+    merge_queries_with_dir_year,
     norm,
     parse_release,
     safe_name,
@@ -254,6 +256,55 @@ def _detect_batch_root(parent_paths: list[dict[str, str]], cfg: Any) -> Optional
     return None
 
 
+def _assert_single_work_target(
+    scan: dict[str, Any],
+    *,
+    name: str,
+    is_dir: bool,
+    cfg: Any,
+) -> None:
+    """拦截多作品批次/容器目录，防止单作品修正把整批不同影片错误合并到同一部作品目录。"""
+    if not is_dir:
+        return
+    defs = cfg.tidy.defaults
+    container_names = {
+        "_review", "_unmatched", "tidy_reports",
+        "电影", "剧集", "演唱会", "movies", "movie", "series", "tv", "concerts", "concert",
+        str(getattr(defs, "movie_root_name", "电影") or "电影").strip().lower(),
+        str(getattr(defs, "concert_root_name", "演唱会") or "演唱会").strip().lower(),
+        str(getattr(defs, "series_root_name", "剧集") or "剧集").strip().lower(),
+    }
+    self_low = str(name or "").strip().lower()
+    if self_low in container_names:
+        raise TidyError(
+            f"「{name}」是批量分类/待定容器目录，「单作品修正识别」仅支持单个电影/剧集文件夹或单个视频文件；"
+            "批量重新识别请使用「媒体智能整理」（支持勾选重扫 _unmatched / _review）。",
+            status=400,
+        )
+    direct_dirs = [d for d in (scan.get("subdirs") or []) if len(d.get("rel_dirs") or ()) == 1]
+    hit_containers = [str(d.get("name") or "") for d in direct_dirs if str(d.get("name") or "").strip().lower() in container_names]
+    if hit_containers:
+        joined = " / ".join(sorted(set(hit_containers))[:4])
+        raise TidyError(
+            f"该目录包含批量整理子目录（{joined}），属于多作品批次目录；「单作品修正识别」仅支持单个电影/剧集文件夹或单个视频文件，"
+            "请改用「媒体智能整理」（可勾选重扫 _unmatched / _review）或进入具体单部作品文件夹后再修正。",
+            status=400,
+        )
+    video_top_dirs: set[str] = set()
+    for v in (scan.get("videos") or []):
+        rds = v.get("rel_dirs") or ()
+        if rds:
+            top_d = str(rds[0]).strip()
+            if top_d and not INTERNAL_DIR_RE.match(top_d) and top_d.lower() not in _EXTRA_DIR_NAMES:
+                video_top_dirs.add(top_d)
+    if len(video_top_dirs) >= 2:
+        raise TidyError(
+            f"该目录下包含 {len(video_top_dirs)} 个独立的视频子文件夹，属于多作品合集/批次目录；"
+            "「单作品修正识别」仅支持单部电影/剧集目录或单个视频文件，批量处理请改用「媒体智能整理」。",
+            status=400,
+        )
+
+
 def _check_protected(app: Any, *, cid: str, full_path: str, is_dir: bool) -> Optional[str]:
     cfg = app.cfg
     try:
@@ -304,16 +355,21 @@ def inspect_target(app: Any, fid: str) -> dict[str, Any]:
         "sha1": str(info.get("sha1") or ""),
         "pickcode": str(info.get("pickcode") or ""),
     })
+    _assert_single_work_target(scan, name=name, is_dir=is_dir, cfg=app.cfg)
 
-    # 从内部视频文件名提取最干净的默认搜索词与年份（绕开外层错刮目录名上的旧 {tmdb-xxx}！）
+    # 从内部视频文件名提取默认搜索词与年份（绕开外层错刮目录名上的旧 {tmdb-xxx}；
+    # 若本身是未匹配目录、目录名不含 {tmdb-xxx}，则合并目录名以保留中文片名如 穹途漠路）
     sample_names = []
     for v in scan["videos"][:5]:
         cleaned = _BAD_MOVIE_EP_PREFIX_RE.sub("", v["name"])
         sample_names.append(cleaned)
+    clean_dir_name = re.sub(r"\s*\{(?:tmdb|imdb|tvdb|douban)-\w+\}", "", name, flags=re.I).strip()
     if not sample_names:
-        sample_names.append(re.sub(r"\s*\{(?:tmdb|imdb|tvdb)-\w+\}", "", name, flags=re.I).strip())
+        sample_names.append(clean_dir_name or name)
 
     queries = build_queries(sample_names)
+    if is_dir and clean_dir_name and not re.search(r"\{(?:tmdb|imdb|tvdb)-\w+\}", name, re.I):
+        queries = merge_queries_with_dir_year(queries, clean_dir_name)
     suggested_query = ""
     suggested_year: Optional[int] = None
     if queries:
@@ -594,6 +650,22 @@ def search_candidates(app: Any, body: dict[str, Any]) -> dict[str, Any]:
                         iid = int(it.get("id") or 0)
                         if iid and iid not in merged_items:
                             merged_items[iid] = it
+                    # 若常规搜索结果偏少，补充 include_adult=True 兜底以覆盖 TMDB softcore=true 等隐藏条目
+                    if len(merged_items) < 3:
+                        items_ad_yr = (
+                            tmdb.search_tv(q_clean, year, "zh-CN", include_adult=True)
+                            if (is_tv and year)
+                            else (tmdb.search_movie(q_clean, year, "zh-CN", include_adult=True) if (not is_tv and year) else [])
+                        )
+                        items_ad_all = (
+                            tmdb.search_tv(q_clean, None, "zh-CN", include_adult=True)
+                            if is_tv
+                            else tmdb.search_movie(q_clean, None, "zh-CN", include_adult=True)
+                        )
+                        for it in list(items_ad_yr[:6]) + list(items_ad_all[:8]):
+                            iid = int(it.get("id") or 0)
+                            if iid and iid not in merged_items:
+                                merged_items[iid] = it
                     for iid, it in merged_items.items():
                         titles = [it.get("name") or it.get("title"), it.get("original_name") or it.get("original_title")]
                         sim = title_sim(q_clean, [t for t in titles if t], is_tv=is_tv)
@@ -763,6 +835,7 @@ def apply_reidentify(app: Any, body: dict[str, Any]) -> dict[str, Any]:
     })
     if scan["truncated"]:
         raise TidyError(f"该目录文件数超过单作品修正上限（{_MAX_SCAN_ITEMS} 项），请改用「媒体智能整理」批量处理", status=400)
+    _assert_single_work_target(scan, name=src_name, is_dir=src_is_dir, cfg=app.cfg)
 
     batch_root = _detect_batch_root(parent_paths, app.cfg) if relocate_mode == "batch" else None
     defs = app.cfg.tidy.defaults

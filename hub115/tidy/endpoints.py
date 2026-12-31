@@ -36,11 +36,13 @@ from .merge_router import (
     SERIES_CAT_SET,
     SKIP_DIR_NAMES,
     extract_tmdb_id,
+    extract_work_id,
     inspect_merge_scope,
     resolve_effective_merge_config,
 )
 from .metadb import (
     check_fts5_trigram,
+    check_metadb_update,
     create_blank_metadb,
     delete_managed_version,
     invalidate_metadb_status_cache,
@@ -147,6 +149,12 @@ def handle_status(app: Any) -> dict[str, Any]:
 
     paths = get_tidy_paths(cfg, ensure=False)
     ov_cnt = len(load_overrides_rules(cfg)) if paths.overrides_path.is_file() else 0
+    try:
+        from ..media.binary import detect_mediainfo_binary
+
+        mi_avail = bool(detect_mediainfo_binary(cfg.mediainfo.bin).get("available"))
+    except Exception:
+        mi_avail = False
 
     return {
         "ok": True,
@@ -155,6 +163,7 @@ def handle_status(app: Any) -> dict[str, Any]:
         "tmdb_ready": tmdb_ready,
         "douban_ready": douban_ready,
         "douban_key_set": bool(td.douban_api_key),
+        "mediainfo_available": mi_avail,
         "proxy": proxy_safe_info(td.proxy),
         "zh_backend": ZH_BACKEND,
         "sqlite_version": sq_ver,
@@ -183,7 +192,30 @@ def handle_scope(app: Any, scan_cid: str) -> dict[str, Any]:
     _ensure_master_ready(app)
     ancestors = app.drive.get_ancestors_pairs(cid)
     info = inspect_tidy_scope(app.cfg, cid, ancestors=ancestors)
-    return {"ok": True, **info}
+    # 0-API 探测目录直接子项，识别是否仅剩 _review / _unmatched，供前端自动预勾选并提示
+    pending_dirs = {"has_review": False, "has_unmatched": False, "only_pending": False}
+    try:
+        res_dir = app.drive.list_dir(cid, offset=0, limit=50, order="file_name", asc=True, force=False, local_only=True)
+        items = list((res_dir or {}).get("items") or [])
+        if items:
+            names = [str(it.get("name") or "").strip() for it in items]
+            has_rev = any(it.get("is_dir") and nm == "_review" for it, nm in zip(items, names))
+            has_unm = any(it.get("is_dir") and nm == "_unmatched" for it, nm in zip(items, names))
+            others = [
+                nm for it, nm in zip(items, names)
+                if not (
+                    (it.get("is_dir") and nm in ("_review", "_unmatched", "tidy_reports"))
+                    or nm.startswith(".")
+                )
+            ]
+            pending_dirs = {
+                "has_review": has_rev,
+                "has_unmatched": has_unm,
+                "only_pending": bool((has_rev or has_unm) and not others),
+            }
+    except Exception:
+        pass
+    return {"ok": True, **info, "pending_dirs": pending_dirs}
 
 
 def handle_jobs_list(
@@ -211,6 +243,18 @@ def handle_job_detail(app: Any, job_id: int) -> dict[str, Any]:
         job = tidy_job_get(conn, int(job_id), include_summary=True)
         if job is None:
             raise TidyError("未找到对应的媒体整理作业", status=404)
+        # 消除子进程写库终态 -> runner 回放 ops 修补云盘缓存之间的竞态窗口：
+        # 只要 runner 仍持有当前作业，就继续回报 running，待 0-API 回放与标脏落盘完毕再通知前端 done。
+        runner = getattr(app, "tidy_runner", None)
+        if (
+            runner is not None
+            and job["kind"] in ("apply", "undo_cloud")
+            and job["state"] in ("done", "partial")
+            and runner.active_job_id() == int(job_id)
+        ):
+            job = dict(job)
+            job["state"] = "running"
+            job["phase"] = "sync_cache"
         already_applied = tidy_preview_has_successful_apply(conn, int(job_id)) if job["kind"] == "preview" else False
         has_active = tidy_job_has_active(conn)
         fs_op_id = (job.get("summary") or {}).get("fs_ops_id")
@@ -278,7 +322,10 @@ def handle_job_detail(app: Any, job_id: int) -> dict[str, Any]:
                 disabled_reasons["undo_wb"] = "已撤销本轮离线库沉淀"
             elif not mdb["ready"] or not mdb["writable"]:
                 disabled_reasons["undo_wb"] = "当前离线库不可写或未启用"
-            elif job.get("metadb_fp") and mdb.get("fingerprint") and job["metadb_fp"] != mdb["fingerprint"]:
+            elif job.get("metadb_fp") and (mdb.get("local_fingerprint") or mdb.get("fingerprint")) and job["metadb_fp"] not in {
+                str(mdb.get("local_fingerprint") or ""),
+                str(mdb.get("fingerprint") or ""),
+            }:
                 disabled_reasons["undo_wb"] = "当前生效离线库已切换（指纹与写入时不一致）"
             elif has_active:
                 disabled_reasons["undo_wb"] = "当前有其他整理作业进行中"
@@ -346,8 +393,11 @@ def handle_job_units(
         if q_low:
             hay = f"{label} {folder_name} {title}".lower()
             if q_low not in hay:
-                # 也检索 op 文件名
-                if not any(q_low in (str(o.get("orig_name") or "") + " " + str(o.get("dst") or "")).lower() for o in ops):
+                # 也检索 op 文件名及原位保留单元的文件列表
+                sample_fs = ui.get("sample_files") or []
+                hit_op = any(q_low in (str(o.get("orig_name") or "") + " " + str(o.get("dst") or "")).lower() for o in ops)
+                hit_sf = any(q_low in str(sf.get("rel") or "").lower() for sf in sample_fs if isinstance(sf, dict))
+                if not hit_op and not hit_sf:
                     continue
 
         view_ops = []
@@ -366,12 +416,17 @@ def handle_job_units(
             "idx": idx,
             "label": label,
             "tmdb_id": uo.get("tmdb_id"),
+            "douban_id": uo.get("douban_id") or ui.get("douban_id"),
+            "has_nfo": bool(uo.get("nfo_meta") or ui.get("has_nfo")),
             "source_layer": str(uo.get("source_layer") or ""),
             "ui": ui,
             "has_wash": has_wash,
             "op_count": len(view_ops),
             "ops": view_ops,
         })
+
+    if not cat_f or cat_f == "all":
+        matched.sort(key=lambda x: (0 if x["op_count"] > 0 else 1, x["idx"]))
 
     total = len(matched)
     off = max(0, int(offset or 0))
@@ -486,9 +541,11 @@ def handle_preview(app: Any, body: dict[str, Any]) -> dict[str, Any]:
         "clean_junk": bool(raw_opts.get("clean_junk", cfg.tidy.defaults.clean_junk)),
         "match_name_size": bool(raw_opts.get("match_name_size", cfg.tidy.defaults.use_name_size_l0)),
         "read_nfo": bool(raw_opts.get("read_nfo", False)),
+        "probe_mediainfo": bool(raw_opts.get("probe_mediainfo", True)),
         "sink": bool(raw_opts.get("sink", cfg.tidy.metadb.writeback)),
         "exclude": excl_list[:50],
         "include_unmatched": bool(raw_opts.get("include_unmatched", False)),
+        "include_review": bool(raw_opts.get("include_review", False)),
         "ignore_neg_cache": bool(raw_opts.get("ignore_neg_cache", False)),
         "force_refresh": bool(raw_opts.get("force_refresh", False)),
         "scan_ancestors": [[str(c), str(n)] for c, n in ancestors],
@@ -751,7 +808,7 @@ def handle_metadb_import(app: Any, body: dict[str, Any]) -> dict[str, Any]:
     if use_proxy and not str(app.cfg.tidy.proxy or "").strip():
         raise TidyError("你勾选了使用代理，但尚未在上方保存代理地址", status=400)
     # 先在入口做快速 URL 与防 SSRF 校验，立即返回明确错误码（400/403）
-    validate_import_url(url, allow_private=app.cfg.tidy.metadb.allow_private_urls)
+    validate_import_url(url, allow_private=app.cfg.tidy.metadb.allow_private_urls, resolve_dns=(not use_proxy))
     sha256 = str(body.get("sha256") or "").strip().lower()
     if sha256 and (len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256)):
         raise TidyError("期望 SHA-256 必须为 64 位十六进制字符串", status=400)
@@ -862,6 +919,91 @@ def handle_metadb_delete_version(app: Any, body: dict[str, Any]) -> dict[str, An
     return {"ok": True}
 
 
+def handle_metadb_check_update(app: Any, *, force: bool = False, local_only: bool = False) -> dict[str, Any]:
+    return check_metadb_update(app.cfg, force=force, local_only=local_only)
+
+
+def handle_metadb_update_official(app: Any, body: dict[str, Any]) -> dict[str, Any]:
+    """根据官方 MetaDB v2 清单发起一键流式更新（支持单包或元数据包+指纹包顺序联更，自动带 SHA-256 校验）。"""
+    _ensure_no_active_job(app, msg="有整理或导入作业正在运行，暂不可发起离线库更新")
+    upd = check_metadb_update(app.cfg, force=False, local_only=False)
+    if not upd.get("release_tag") and not (upd.get("meta") or {}).get("download_url"):
+        upd = check_metadb_update(app.cfg, force=True, local_only=False)
+    if not (upd.get("meta") or {}).get("download_url") and not (upd.get("fp") or {}).get("download_url"):
+        err = str(upd.get("check_error") or "无法获取官方 MetaDB v2 清单，请检查网络或代理设置")
+        raise TidyError(err, status=502)
+
+    raw_roles = body.get("roles")
+    if isinstance(raw_roles, list) and raw_roles:
+        want_roles = [str(r).strip() for r in raw_roles if str(r).strip() in ("public_meta", "public_fp")]
+    else:
+        role_s = str(body.get("role") or "auto").strip().lower()
+        if role_s in ("public_meta", "meta"):
+            want_roles = ["public_meta"]
+        elif role_s in ("public_fp", "fp"):
+            want_roles = ["public_fp"]
+        elif role_s == "both":
+            want_roles = ["public_meta", "public_fp"]
+        else:
+            want_roles = []
+            if (upd.get("meta") or {}).get("has_update"):
+                want_roles.append("public_meta")
+            if (upd.get("fp") or {}).get("has_update"):
+                want_roles.append("public_fp")
+            if not want_roles:
+                want_roles = ["public_meta"]
+
+    if not want_roles:
+        raise TidyError("未指定需要更新的公开数据集", status=400)
+
+    if "use_proxy" in body:
+        use_proxy = bool(body.get("use_proxy"))
+    else:
+        use_proxy = bool(str(app.cfg.tidy.proxy or "").strip())
+    if use_proxy and not str(app.cfg.tidy.proxy or "").strip():
+        use_proxy = False
+
+    items: list[dict[str, str]] = []
+    for r_key in want_roles:
+        art = (upd.get("meta") if r_key == "public_meta" else upd.get("fp")) or {}
+        dl_url = str(art.get("download_url") or "").strip()
+        gz_sha = str(art.get("gz_sha256") or "").strip().lower()
+        if not dl_url:
+            raise TidyError(f"远端清单缺少 {r_key} 下载地址", status=502)
+        validate_import_url(dl_url, allow_private=app.cfg.tidy.metadb.allow_private_urls, resolve_dns=(not use_proxy))
+        items.append({
+            "role": r_key,
+            "file": str(art.get("file") or ""),
+            "url": dl_url,
+            "sha256": gz_sha,
+        })
+
+    conn = connect(app.cfg.db_path, readonly=False)
+    try:
+        with transaction(conn):
+            jid = tidy_job_create(
+                conn,
+                kind="metadb_import",
+                uid=_master_uid(app),
+                options={
+                    "url": items[0]["url"],
+                    "sha256": items[0]["sha256"],
+                    "items": items,
+                    "use_proxy": use_proxy,
+                    "official_release_tag": str(upd.get("release_tag") or ""),
+                },
+            )
+    finally:
+        conn.close()
+    app.tidy_runner.kick()
+    return {
+        "ok": True,
+        "job_id": jid,
+        "items": [{"role": it["role"], "file": it["file"]} for it in items],
+        "release_tag": str(upd.get("release_tag") or ""),
+    }
+
+
 def handle_overrides_save(app: Any, body: dict[str, Any]) -> dict[str, Any]:
     rules = body.get("rules")
     try:
@@ -940,6 +1082,7 @@ def handle_merge_config_save(app: Any, body: dict[str, Any]) -> dict[str, Any]:
         patch["default_mode"] = m
     for sk in (
         "movie_target_mapping",
+        "douban_movie_target",
         "concert_target_mapping",
         "series_default_mapping",
         "custom_folder_cid",
@@ -1019,11 +1162,16 @@ def handle_merge_inspect(
     detected_label = "已整理汇总目录"
     top_dirs: list[str] = []
     custom_batch_dirs: list[str] = []
-    single_tmdb = extract_tmdb_id(scan_name)
+    single_wk = extract_work_id(scan_name)
+    single_tmdb = single_wk[1] if (single_wk and single_wk[0] == "tmdb") else None
     inferred_cat = ""
-    if single_tmdb is not None:
+    if single_wk is not None:
         detected_hint = "single_work"
-        detected_label = f"单部已整理作品 {{tmdb-{single_tmdb}}}"
+        detected_label = (
+            f"单部已整理作品 {{tmdb-{single_wk[1]}}}"
+            if single_wk[0] == "tmdb"
+            else f"单部已整理作品 {{douban-{single_wk[1]}}}"
+        )
         for _, anm in reversed(ancestors[:-1]):
             if str(anm).upper() in SERIES_CAT_SET:
                 inferred_cat = str(anm).upper()
@@ -1060,7 +1208,7 @@ def handle_merge_inspect(
                 if not nm or nm in SKIP_DIR_NAMES or nm.startswith("."):
                     continue
                 top_dirs.append(nm)
-                if nm not in std_set and nm.lower() not in std_set and nm.upper() not in SERIES_CAT_SET and extract_tmdb_id(nm) is None:
+                if nm not in std_set and nm.lower() not in std_set and nm.upper() not in SERIES_CAT_SET and extract_work_id(nm) is None:
                     custom_batch_dirs.append(nm)
             if top_dirs and all(d.upper() in SERIES_CAT_SET for d in top_dirs):
                 detected_hint = "series"
@@ -1100,6 +1248,7 @@ def handle_merge_preview(app: Any, body: dict[str, Any]) -> dict[str, Any]:
         ov["mode"] = str(raw_opts["mode"])
     for sk in (
         "movie_target_mapping",
+        "douban_movie_target",
         "concert_target_mapping",
         "series_default_mapping",
         "custom_folder_cid",

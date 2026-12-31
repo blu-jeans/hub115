@@ -169,10 +169,14 @@ def save_preview_plan(
         unit_entry: dict[str, Any] = {
             "label": uo.get("label", ""),
             "tmdb_id": uo.get("tmdb_id"),
+            "douban_id": uo.get("douban_id"),
             "source_layer": uo.get("source_layer", ""),
             "pending_writeback": (res.pending_writeback if res and getattr(res, "pending_writeback", None) else None),
             "ops": ops_s,
         }
+        nfo_meta = uo.get("nfo_meta") or (res.nfo_meta if res and getattr(res, "nfo_meta", None) else None)
+        if nfo_meta:
+            unit_entry["nfo_meta"] = nfo_meta
         if uo.get("ui"):
             unit_entry["ui"] = uo["ui"]
         if is_p115 or uo.get("sink_meta"):

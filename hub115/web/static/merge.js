@@ -266,6 +266,7 @@
         const modeSel = $("#setMgModeSel");
         if (modeSel) modeSel.value = cfg.default_mode || cfg.mode || "emby";
         if ($("#setMgMovieTarget")) $("#setMgMovieTarget").innerHTML = mappingOptionsHtml(cfg.movie_target_mapping, { emptyLabel: "— 不处理电影 —", filterGroup: "movies" });
+        if ($("#setMgDoubanMovieTarget")) $("#setMgDoubanMovieTarget").value = cfg.douban_movie_target || "";
         if ($("#setMgConcertTarget")) $("#setMgConcertTarget").innerHTML = mappingOptionsHtml(cfg.concert_target_mapping, { emptyLabel: "— 不处理演唱会 —", filterGroup: "concert" });
         if ($("#setMgSeriesDef")) $("#setMgSeriesDef").innerHTML = mappingOptionsHtml(cfg.series_default_mapping, { emptyLabel: "— 不使用默认库（按 10 分类） —", filterGroup: "series" });
 
@@ -325,6 +326,7 @@
             default_mode: $("#setMgModeSel") ? $("#setMgModeSel").value : "emby",
             movie_target_mapping: mvT,
             movie_compare_mappings: readCheckedChips($("#setMgMovieCmp"), "data-smg-mcmp", mvT),
+            douban_movie_target: ($("#setMgDoubanMovieTarget") ? $("#setMgDoubanMovieTarget").value : "").trim(),
             concert_target_mapping: ccT,
             concert_compare_mappings: readCheckedChips($("#setMgConcertCmp"), "data-smg-ccmp", ccT),
             series_target_mappings: sTargets,
@@ -422,6 +424,12 @@
         } else {
             parts.push(`<div><b>电影入库：</b><span class="hint">未指定（电影将跳过）</span></div>`);
         }
+        if (MG.doubanMovieTarget) {
+            const dbLabel = MG.doubanMovieTargetMapping
+                ? `<span class="badge b-cyan">${esc(MG.doubanMovieTargetMapping)}</span> <span class="hint">（Emby 映射 · 实时同步 STRM/NFO）</span>`
+                : `<code>${esc(MG.doubanMovieTarget)}</code> <span class="hint">（115 独立目录 · 随迁 NFO 与海报）</span>`;
+            parts.push(`<div><b>无 TMDB 电影：</b>${dbLabel}</div>`);
+        }
         if (MG.concertTarget) {
             parts.push(`<div><b>演唱会：</b><span class="badge b-blue">${esc(MG.concertTarget)}</span></div>`);
         }
@@ -464,6 +472,8 @@
         MG.mode = cfg.has_emby_mappings ? (cfg.default_mode || cfg.mode || "emby") : "folder";
         MG.movieTarget = cfg.movie_target_mapping || "";
         MG.movieCompare = Array.isArray(cfg.movie_compare_mappings) ? cfg.movie_compare_mappings.slice() : [];
+        MG.doubanMovieTarget = cfg.douban_movie_target || "";
+        MG.doubanMovieTargetMapping = cfg.douban_movie_target_mapping || "";
         MG.concertTarget = cfg.concert_target_mapping || "";
         MG.concertCompare = Array.isArray(cfg.concert_compare_mappings) ? cfg.concert_compare_mappings.slice() : [];
         MG.seriesTargets = Object.assign({}, cfg.series_target_mappings || {});
@@ -538,7 +548,7 @@
                 if (btn) btn.disabled = false;
             } else {
                 msgBox.className = "td-alert ok";
-                msgBox.innerHTML = `<div>✓ 预检通过：跳过重整理，直接按 <code>{tmdb-ID}</code> 与目录结构跨库合并洗版${MG.mode === "emby" ? "（合并后立即同步 STRM 并局部刷新 Emby）" : "（纯云端自定义目录合并，无 Emby 依赖）"}。</div>${batchHint}`;
+                msgBox.innerHTML = `<div>✓ 预检通过：跳过重整理，直接按 <code>{tmdb-ID}</code> / <code>{douban-ID}</code> 与目录结构跨库合并洗版${MG.mode === "emby" ? "（合并后立即同步 STRM/NFO 并局部刷新 Emby）" : "（纯云端自定义目录合并，无 Emby 依赖）"}。</div>${batchHint}`;
                 if (btn) btn.disabled = false;
             }
         } catch (e) {
@@ -751,11 +761,13 @@
                     failed: ["本地联动异常", "b-red"],
                 };
                 const [lbl, bcls] = stMap[st] || [st, "b-gray"];
+                const crN = Number(ld.create || 0);
+                const delN = Number(ld.delete || 0);
                 const statsHtml = st === "applied"
                     ? `<div class="td-res-strip">
-                        <span>STRM 新增 <b>+${ld.create || 0}</b></span>
+                        <span>STRM 新增 <b>${crN > 0 ? `+${crN}` : "0"}</b></span>
                         <span>改写 <b>${ld.rewrite || 0}</b></span>
-                        <span>删除 <b>-${ld.delete || 0}</b></span>
+                        <span>删除 <b>${delN > 0 ? `-${delN}` : "0"}</b></span>
                         ${ld.emby_sent !== undefined ? `<span>Emby 精准刷新 <b>${ld.emby_sent}</b> 条</span>` : ""}
                         ${ld.deferred_prune ? `<span>延迟清旧壳 <b>${ld.deferred_prune}</b> 个（5m 后静默清理，零全扫）</span>` : ""}
                         ${ld.life_advanced_id ? `<span>生活事件防洪推进至 <code>#${ld.life_advanced_id}</code></span>` : ""}
@@ -899,7 +911,7 @@
                     const rows = [];
                     for (const m of (it.move_ops || [])) {
                         rows.push(`<div class="td-op-row">
-                            <span class="badge b-green">${m.file_kind === "video" ? "迁入视频" : (m.file_kind === "subtitle" ? "迁入字幕" : "迁入花絮")}</span>
+                            <span class="badge b-green">${m.file_kind === "video" ? "迁入视频" : (m.file_kind === "subtitle" ? "迁入字幕" : (m.file_kind === "meta" ? "迁入元数据" : "迁入花絮"))}</span>
                             <span class="td-op-src mono">${esc(m.src_name)}</span>
                             <span class="hint">(${esc(fmtBytes(m.size || 0))})</span>
                             <span class="td-arrow">→</span>

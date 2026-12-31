@@ -42,6 +42,7 @@ from .dao import (
     tidy_preview_has_successful_apply,
 )
 from .engine.metadb_schema_v2 import ROLE_PUBLIC_FP
+from .engine.mediainfo_hint import extract_media_hints_from_json, extract_media_hints_from_summary
 from .engine.meta_store import MetaStore
 from .engine.online_api import DoubanClient, TMDBClient
 from .engine.organizer import TidyCancelledError, run_tidy
@@ -54,7 +55,13 @@ from .importer import ImportCancelledError, import_metadb_from_url
 from .merge_executor import apply_saved_merge_plan
 from .merge_planner import MergeCancelledError, build_merge_preview_plan
 from .merge_router import inspect_merge_scope, resolve_effective_merge_config
-from .metadb import adopt_inbox_file, invalidate_metadb_status_cache, metadb_status, verify_sqlite_file
+from .metadb import (
+    adopt_inbox_file,
+    invalidate_metadb_status_cache,
+    metadb_status,
+    migrate_external_local_overlay_if_needed,
+    verify_sqlite_file,
+)
 from .net import mask_url_secrets
 from .settings import build_engine_config, get_job_dir, get_tidy_paths, open_active_metastore, resolve_active_metadb_path
 from .tree_cache import try_load_cached_tree_snapshot
@@ -150,6 +157,8 @@ def _run_job_locked(cfg: HubConfig, job_id: int) -> int:
     kind = str(job["kind"])
     job_dir = get_job_dir(cfg, job_id, ensure=True)
     last_hb = [0.0]
+    last_prog_hb = [0.0]
+    last_prog_phase = [""]
     cancel_cached = [False]
     touched_accum: set[str] = set()
 
@@ -164,9 +173,19 @@ def _run_job_locked(cfg: HubConfig, job_id: int) -> int:
         bump_cloud_seq: bool = False,
     ) -> bool:
         now = time.monotonic()
-        if not force and not bump_cloud_seq and (now - last_hb[0]) < 0.8:
-            return cancel_cached[0]
+        has_prog = (phase is not None or bool(msg))
+        phase_changed = bool(phase is not None and str(phase) != last_prog_phase[0])
+        if not force and not bump_cloud_seq and not phase_changed:
+            if has_prog:
+                if (now - last_prog_hb[0]) < 0.4:
+                    return cancel_cached[0]
+            elif (now - last_hb[0]) < 0.8:
+                return cancel_cached[0]
         last_hb[0] = now
+        if has_prog:
+            last_prog_hb[0] = now
+            if phase is not None:
+                last_prog_phase[0] = str(phase)
         prog: Optional[dict[str, Any]] = None
         if phase is not None or msg:
             prog = {
@@ -261,6 +280,169 @@ def _run_job_locked(cfg: HubConfig, job_id: int) -> int:
         return 1
 
 
+def _build_p115_mediainfo_prefetcher(
+    cfg: HubConfig,
+    api: Any,
+    p115_fs: P115FS,
+    *,
+    max_live_probes: int = 30,
+    progress_fn: Optional[Any] = None,
+    cancel_fn: Optional[Any] = None,
+):
+    """
+    构建 115 按需 MediaInfo 二轮消歧探测回调：
+      - 优先读取 hub115.db media_probes 持久化缓存（0 流量、0 API、不计入本轮新探上限）；
+      - 未命中时复用 MediaLoopbackServer + P115ClientRangeSource + 官方 mediainfo CLI (--ParseSpeed=0)，
+        仅读文件头尾约 1 MiB 提取片长/帧率/音轨语种/内嵌标题/编码日期，并写回 media_probes 供后续与面板复用；
+      - 单次预览严格限制新探上限（默认 30 个），每次探测前检查取消信号，单文件失败自动跳过不中断整轮。
+    """
+    from ..media.binary import detect_mediainfo_binary
+    from ..media.loopback import MediaLoopbackServer
+    from ..media.probe import _run_cli_once, _scrub_url
+    from ..media.sources import P115ClientRangeSource
+    from ..media.store import MediaProbeStore
+    from ..media.summary import summarize_mediainfo_json
+    import tempfile
+
+    def _prefetch(targets: list[tuple[str, int]]) -> dict[str, dict[str, Any]]:
+        if not targets:
+            return {}
+        det = detect_mediainfo_binary(cfg.mediainfo.bin)
+        if not det.get("available"):
+            _emit("[MediaInfo 辅助] 未检测到 mediainfo 可执行程序，已跳过二轮深度探测")
+            return {}
+
+        store = MediaProbeStore(lambda: cfg)
+        out: dict[str, dict[str, Any]] = {}
+        to_probe: list[tuple[str, Any, str]] = []
+        cache_hits = 0
+
+        for vp, _sz in targets:
+            if cancel_fn is not None and cancel_fn():
+                raise TidyCancelledError("整理预览已取消")
+            vf = p115_fs.node(vp)
+            if vf is None or not vf.pickcode or vf.size <= 0:
+                continue
+            sha = (vf.sha1 or "").strip().upper()
+            ck = f"sha1:{sha}:{vf.size}" if len(sha) == 40 else f"115:{vf.fid}:{vf.mtime}:{vf.size}"
+            cached = store.get_probe(ck)
+            if cached is not None:
+                hints: dict[str, Any] = {}
+                rep_j = store.get_report(ck, kind="json")
+                if rep_j and rep_j.get("content"):
+                    try:
+                        jd_c = json.loads(rep_j["content"])
+                        if isinstance(jd_c, list) and jd_c:
+                            jd_c = jd_c[0]
+                        if isinstance(jd_c, dict):
+                            hints = extract_media_hints_from_json(jd_c)
+                    except Exception:
+                        hints = {}
+                if not hints:
+                    hints = extract_media_hints_from_summary(cached.get("summary") or {})
+                if hints:
+                    out[vp] = hints
+                    cache_hits += 1
+                continue
+            if len(to_probe) < max(0, int(max_live_probes)):
+                to_probe.append((vp, vf, ck))
+
+        if cache_hits:
+            _emit(f"[MediaInfo 辅助] 命中已有探测缓存 {cache_hits} 个（0 流量）")
+        if not to_probe:
+            return out
+
+        _emit(f"[MediaInfo 辅助] 开始轻量探测 {len(to_probe)} 个待定视频文件头（上限 {max_live_probes} 个）...")
+        lb = MediaLoopbackServer()
+        max_bytes = min(16, max(4, int(cfg.mediainfo.max_bytes_mb or 8))) * 1024 * 1024
+        timeout_sec = min(30.0, max(12.0, float(cfg.mediainfo.timeout_sec or 25.0)))
+        cur_ver = str(det.get("version") or "")
+        probed_ok = 0
+        try:
+            with tempfile.TemporaryDirectory(prefix="hub115_tdmi_") as tmp_dir:
+                for idx_p, (vp, vf, ck) in enumerate(to_probe, 1):
+                    if cancel_fn is not None and cancel_fn():
+                        raise TidyCancelledError("整理预览已取消")
+                    if progress_fn is not None:
+                        progress_fn("mediainfo", idx_p - 1, len(to_probe), f"MediaInfo 探测 {idx_p}/{len(to_probe)}: {vf.name[:36]}")
+                    src = P115ClientRangeSource(api, pickcode=vf.pickcode, size=vf.size)
+                    sess = None
+                    t0 = time.monotonic()
+                    try:
+                        sess, url = lb.open_session(
+                            content_key=ck,
+                            filename=vf.name,
+                            source=src,
+                            max_bytes=max_bytes,
+                            ttl=timeout_sec + 15.0,
+                            range_cache_ttl=30.0,
+                        )
+                        raw_json_str = _run_cli_once(
+                            [det["bin"], "--Output=JSON", "--Full", "--ParseSpeed=0", url],
+                            timeout_sec=timeout_sec,
+                            tmp_dir=tmp_dir,
+                        )
+                        raw_json_scrub = _scrub_url(raw_json_str, url, sess.token)
+                        parsed_json = json.loads(raw_json_scrub)
+                        if isinstance(parsed_json, list) and parsed_json:
+                            parsed_json = parsed_json[0]
+                        if not isinstance(parsed_json, dict):
+                            continue
+                        hints = extract_media_hints_from_json(parsed_json)
+                        if hints:
+                            out[vp] = hints
+                            probed_ok += 1
+                        # 同步复用块缓存生成标准/Full 文本并落库 media_probes，供后续预览与面板查看 0 流量复用
+                        try:
+                            text_std = _scrub_url(
+                                _run_cli_once([det["bin"], "--ParseSpeed=0", url], timeout_sec=10.0, tmp_dir=tmp_dir),
+                                url, sess.token,
+                            )
+                            text_full = _scrub_url(
+                                _run_cli_once([det["bin"], "--Full", "--ParseSpeed=0", url], timeout_sec=10.0, tmp_dir=tmp_dir),
+                                url, sess.token,
+                            )
+                            summary = summarize_mediainfo_json(parsed_json, fallback_name=vf.name, fallback_size=vf.size)
+                            store.put_probe(
+                                key=ck,
+                                provider="115",
+                                file_id=vf.fid,
+                                name=vf.name,
+                                size=vf.size,
+                                sha1=(vf.sha1 or "").upper(),
+                                mi_version=cur_ver,
+                                summary=summary,
+                                raw_json_str=raw_json_scrub,
+                                text_std=text_std,
+                                text_full=text_full,
+                                bytes_read=int(sess.upstream_bytes),
+                                upstream_reqs=int(sess.upstream_reqs),
+                                elapsed_ms=max(1, int((time.monotonic() - t0) * 1000)),
+                                truncated=bool(sess.truncated),
+                            )
+                        except Exception:
+                            pass
+                    except TidyCancelledError:
+                        raise
+                    except Exception as exc:
+                        _emit(f"  [MediaInfo 辅助] 跳过 {vf.name}: {exc}")
+                    finally:
+                        if sess is not None:
+                            try:
+                                lb.revoke_session(sess)
+                            except Exception:
+                                pass
+                        src.close()
+            if progress_fn is not None:
+                progress_fn("mediainfo", len(to_probe), len(to_probe), f"MediaInfo 探测完成 ({probed_ok}/{len(to_probe)})")
+            _emit(f"[MediaInfo 辅助] 本轮新探成功 {probed_ok}/{len(to_probe)} 个（缓存命中 {cache_hits} 个）")
+        finally:
+            lb.close()
+        return out
+
+    return _prefetch
+
+
 def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_cancelled, _finish) -> int:
     opts = dict(job.get("options") or {})
     scan_cid = validate_tidy_cid(job.get("scan_cid"), field="scan_cid")
@@ -285,7 +467,12 @@ def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_can
         proxy=eng_cfg.proxy,
         cache_db_path=eng_cfg.tidy_cache_db_path,
     )
-    douban = DoubanClient(eng_cfg.douban_api_key, proxy=eng_cfg.proxy, enabled=eng_cfg.use_douban)
+    douban = DoubanClient(
+        eng_cfg.douban_api_key,
+        proxy=eng_cfg.proxy,
+        enabled=eng_cfg.use_douban,
+        cache_db_path=eng_cfg.tidy_cache_db_path,
+    )
     overrides = UserOverrides(eng_cfg.overrides_path)
 
     try:
@@ -388,6 +575,19 @@ def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_can
         exclude_pats = [str(x).strip() for x in (opts.get("exclude") or []) if str(x).strip()]
         read_nfo = bool(opts.get("read_nfo", False))
         nfo_prefetch = (lambda ps: p115_fs.prefetch_nfos(ps, max_files=50)) if read_nfo else None
+        probe_mi = bool(opts.get("probe_mediainfo", True))
+        mi_prefetch = (
+            _build_p115_mediainfo_prefetcher(
+                cfg,
+                api,
+                p115_fs,
+                max_live_probes=30,
+                progress_fn=lambda ph, c, t, m: _hb(ph, c, t, m, force=(c == 0 or c == t)),
+                cancel_fn=_is_cancelled,
+            )
+            if probe_mi
+            else None
+        )
 
         res = run_tidy(
             cfg=eng_cfg,
@@ -398,6 +598,7 @@ def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_can
             only_mode=only_mode,
             exclude_patterns=exclude_pats,
             include_unmatched=bool(opts.get("include_unmatched", False)),
+            include_review=bool(opts.get("include_review", False)),
             ignore_neg_cache=bool(opts.get("ignore_neg_cache", False)),
             save_report=True,
             save_plan=True,
@@ -405,11 +606,12 @@ def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_can
             fs=p115_fs,
             report_dir=str(job_dir),
             nfo_prefetch_fn=nfo_prefetch,
+            mediainfo_prefetch_fn=mi_prefetch,
             plan_extra=plan_extra,
             plan_filename="plan_115.json",
             display_scan_root=f"115:///{snapshot.scan_path} (cid={snapshot.scan_cid})",
             display_dest_root=f"115:///{snapshot.scan_path} (cid={snapshot.scan_cid})",
-            progress_fn=lambda ph, c, t, m: _hb(ph, c, t, m),
+            progress_fn=lambda ph, c, t, m: _hb(ph, c, t, m, force=(c == 0 or c == t)),
             cancel_fn=_is_cancelled,
         )
 
@@ -602,6 +804,7 @@ def _do_apply(
                 on_cloud_change=_on_cloud_change,
                 emit=_emit,
                 run_id_override=resume_run_id,
+                poster_proxy=cfg.tidy.proxy,
             )
         finally:
             try:
@@ -641,7 +844,7 @@ def _do_apply(
             summary=summary,
             run_id=str(res.get("run_id") or ""),
             plan_sha256=actual_sha,
-            metadb_fp=str(after_mdb.get("fingerprint") or ""),
+            metadb_fp=str(after_mdb.get("local_fingerprint") or after_mdb.get("fingerprint") or ""),
             phase="done",
         )
         return 0
@@ -795,7 +998,10 @@ def _do_undo_writeback(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int
         raise TidyError("当前未启用有效的离线元数据库", status=412)
     if not mdb_info["writable"]:
         raise TidyError("当前离线元数据库为只读状态，无法撤销沉淀", status=412)
-    if parent.get("metadb_fp") and mdb_info.get("fingerprint") and parent["metadb_fp"] != mdb_info["fingerprint"]:
+    if parent.get("metadb_fp") and (mdb_info.get("local_fingerprint") or mdb_info.get("fingerprint")) and parent["metadb_fp"] not in {
+        str(mdb_info.get("local_fingerprint") or ""),
+        str(mdb_info.get("fingerprint") or ""),
+    }:
         raise TidyError("当前生效的离线库与该次整理写入时的离线库指纹不一致，已拒绝撤销", status=412)
 
     _hb("undo_wb", 0, 1, f"正在按 run_id={parent['run_id']} 撤销本机叠加层回写与沉淀…", force=True)
@@ -824,31 +1030,62 @@ def _do_undo_writeback(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int
 
 def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _finish) -> int:
     opts = dict(job.get("options") or {})
-    url = str(opts.get("url") or "").strip()
-    if not url:
-        raise TidyError("缺少远程导入 URL", status=400)
-    res = import_metadb_from_url(
-        cfg,
-        job_id=int(job["id"]),
-        url=url,
-        expected_sha256=str(opts.get("sha256") or ""),
-        use_proxy=bool(opts.get("use_proxy", False)),
-        progress_fn=lambda ph, c, t, spd, m: _hb(ph, c, t, m, speed=spd),
-        cancel_fn=_is_cancelled,
-        log=_emit,
-    )
-    store = ConfigStore(cfg.config_path)
-    role = str(res.get("dataset_role") or "")
-    patch: dict[str, Any] = {"mode": "managed"}
-    if role == ROLE_PUBLIC_FP:
-        patch["managed_fp_file"] = res["managed_file"]
+    raw_items = opts.get("items")
+    queue: list[dict[str, str]] = []
+    if isinstance(raw_items, list) and raw_items:
+        for it in raw_items:
+            if isinstance(it, dict) and str(it.get("url") or "").strip():
+                queue.append({
+                    "url": str(it.get("url") or "").strip(),
+                    "sha256": str(it.get("sha256") or "").strip(),
+                    "role": str(it.get("role") or "").strip(),
+                    "file": str(it.get("file") or "").strip(),
+                })
     else:
-        patch["managed_file"] = res["managed_file"]
-    store.update_tidy_metadb(patch)
-    _emit(f"[在线导入完成] 已原子切换公开数据集 ({role or 'public_meta'}) -> {res['managed_file']}")
-    _finish(
-        "done",
-        summary={
+        url = str(opts.get("url") or "").strip()
+        if url:
+            queue.append({
+                "url": url,
+                "sha256": str(opts.get("sha256") or "").strip(),
+                "role": "",
+                "file": "",
+            })
+    if not queue:
+        raise TidyError("缺少远程导入 URL", status=400)
+
+    use_proxy = bool(opts.get("use_proxy", False))
+    store = ConfigStore(cfg.config_path)
+    cur_cfg = cfg
+    # 若从自有本地目录（external）切入托管模式（managed），先无损复制已有本机沉淀 ctmdb_local.sqlite
+    mig = migrate_external_local_overlay_if_needed(cur_cfg, log=_emit)
+
+    imported_results: list[dict[str, Any]] = []
+    extra_keep: set[str] = set()
+    total_items = len(queue)
+    for idx, item in enumerate(queue, start=1):
+        prefix = f"[{idx}/{total_items}] " if total_items > 1 else ""
+        role_zh = "指纹包" if item.get("role") == ROLE_PUBLIC_FP else ("元数据包" if item.get("role") else "公开包")
+        res = import_metadb_from_url(
+            cur_cfg,
+            job_id=int(job["id"]) * 10 + idx if total_items > 1 else int(job["id"]),
+            url=item["url"],
+            expected_sha256=item.get("sha256") or "",
+            use_proxy=use_proxy,
+            extra_keep_files=extra_keep,
+            progress_fn=lambda ph, c, t, spd, m, _p=prefix, _r=role_zh: _hb(ph, c, t, f"{_p}{_r} · {m}", speed=spd),
+            cancel_fn=_is_cancelled,
+            log=_emit,
+        )
+        role = str(res.get("dataset_role") or "")
+        patch: dict[str, Any] = {"mode": "managed"}
+        if role == ROLE_PUBLIC_FP:
+            patch["managed_fp_file"] = res["managed_file"]
+        else:
+            patch["managed_file"] = res["managed_file"]
+        cur_cfg = store.update_tidy_metadb(patch)
+        extra_keep.add(res["managed_file"])
+        _emit(f"[在线导入完成] {prefix}已原子切换公开数据集 ({role or 'public_meta'}) -> {res['managed_file']}")
+        imported_results.append({
             "managed_file": res["managed_file"],
             "dataset_role": role,
             "format": res["format"],
@@ -856,6 +1093,21 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
             "sha256": res["sha256"],
             "counts": (res.get("stats") or {}).get("counts") or {},
             "schema": (res.get("stats") or {}).get("schema") or "",
+        })
+
+    last = imported_results[-1]
+    _finish(
+        "done",
+        summary={
+            "managed_file": last["managed_file"],
+            "dataset_role": last["dataset_role"],
+            "format": last["format"],
+            "download_bytes": sum(int(x.get("download_bytes") or 0) for x in imported_results),
+            "sha256": last["sha256"],
+            "counts": last["counts"],
+            "schema": last["schema"],
+            "imported": imported_results,
+            "local_migrated": bool(mig.get("migrated")),
             "config_switched": True,
         },
         phase="done",
@@ -867,6 +1119,7 @@ def _do_metadb_adopt(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int:
     opts = dict(job.get("options") or {})
     name = str(opts.get("name") or "").strip()
     _hb("verify", 0, 1, f"正在校验并审计 inbox/{name} …", force=True)
+    migrate_external_local_overlay_if_needed(cfg, log=_emit)
     fname, role, stats = adopt_inbox_file(
         cfg,
         name,
@@ -951,7 +1204,7 @@ def _do_merge_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _
             preloaded_snapshot=preloaded_snap,
             single_kind_override=str(opts.get("single_kind") or ""),
             single_cat_override=str(opts.get("single_cat") or ""),
-            progress_fn=lambda ph, c, t, m: _hb(ph, c, t, m),
+            progress_fn=lambda ph, c, t, m: _hb(ph, c, t, m, force=(c == 0 or c == t)),
             cancel_fn=_is_cancelled,
             emit=_emit,
         )
@@ -1174,7 +1427,7 @@ def _do_merge_apply(
             summary=summary,
             run_id=str(res.get("run_id") or ""),
             plan_sha256=actual_sha,
-            metadb_fp=str(after_mdb.get("fingerprint") or ""),
+            metadb_fp=str(after_mdb.get("local_fingerprint") or after_mdb.get("fingerprint") or ""),
             phase="done",
         )
         return 0

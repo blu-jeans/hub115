@@ -99,8 +99,13 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-def validate_import_url(raw_url: str, *, allow_private: bool = False) -> tuple[urllib.parse.SplitResult, list[str]]:
-    """校验导入 URL 格式与目标 IP 安全性，返回 (SplitResult, resolved_ips)。"""
+def validate_import_url(
+    raw_url: str,
+    *,
+    allow_private: bool = False,
+    resolve_dns: bool = True,
+) -> tuple[urllib.parse.SplitResult, list[str]]:
+    """校验导入 URL 格式与目标 IP 安全性，返回 (SplitResult, resolved_ips)。代理模式可传 resolve_dns=False 交由代理远端解析，防止国内本地 DNS 污染误拦。"""
     s = str(raw_url or "").strip()
     if not s or len(s) > 2048:
         raise TidyError("请输入有效的远程下载 URL", status=400)
@@ -116,6 +121,33 @@ def validate_import_url(raw_url: str, *, allow_private: bool = False) -> tuple[u
     port = u.port or (443 if scheme == "https" else 80)
     if not (1 <= port <= 65535):
         raise TidyError("URL 端口非法", status=400)
+
+    if not resolve_dns:
+        if not allow_private:
+            h_low = host.lower().rstrip(".")
+            try:
+                ipaddress.ip_address(h_low)
+                is_ip = True
+            except ValueError:
+                is_ip = False
+            if is_ip:
+                if _is_forbidden_ip(h_low):
+                    raise TidyError(
+                        f"安全拦截：禁止导入内网/私有/回环地址 ({host})。"
+                        "如确需从局域网服务器导入，请在 config.json 手动开启 tidy.metadb.allow_private_urls",
+                        status=403,
+                    )
+            else:
+                if (
+                    h_low in ("localhost", "ip6-localhost", "ip6-loopback")
+                    or h_low.endswith((".localhost", ".local", ".internal", ".home.arpa", ".lan"))
+                    or "." not in h_low
+                ):
+                    raise TidyError(
+                        f"安全拦截：禁止通过代理访问本地/内网主机名 ({host})",
+                        status=403,
+                    )
+        return u, []
 
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -182,15 +214,17 @@ def _open_import_response(
     allow_private: bool,
     proxy_url: str,
     timeout: float = 30.0,
+    accept: str = "*/*",
 ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, str]:
-    """防 SSRF 打开远程下载流（手动跟随最多 5 跳重定向并逐跳重检）。"""
+    """防 SSRF 打开远程下载流（手动跟随最多 5 跳重定向并逐跳重检；代理模式交由代理远端解析域名，兼容国内 DNS 污染与 Fake-IP）。"""
     cur_url = raw_url
     prev_scheme = ""
     ssl_ctx = ssl.create_default_context()
     proxy_spec = parse_proxy_url(proxy_url) if str(proxy_url or "").strip() else None
+    use_proxy_mode = bool(proxy_spec is not None and proxy_spec.type != "direct")
 
     for hop in range(_MAX_REDIRECTS + 1):
-        u, ips = validate_import_url(cur_url, allow_private=allow_private)
+        u, ips = validate_import_url(cur_url, allow_private=allow_private, resolve_dns=(not use_proxy_mode))
         scheme = u.scheme.lower()
         if prev_scheme == "https" and scheme == "http":
             raise TidyError("安全拦截：禁止重定向从 HTTPS 降级为 HTTP", status=403)
@@ -203,7 +237,7 @@ def _open_import_response(
         headers = {
             "Host": host_hdr,
             "User-Agent": "hub115-metadb-importer/1.0",
-            "Accept": "*/*",
+            "Accept": accept,
             "Accept-Encoding": "identity",
             "Connection": "close",
         }
@@ -213,23 +247,21 @@ def _open_import_response(
         last_exc: Optional[Exception] = None
         req_target = path_q
 
-        if proxy_spec is not None and proxy_spec.type != "direct":
-            # 代理模式同样钉扎已校验 IP（HTTP CONNECT 目标写 IP，TLS SNI 与 Host 头仍为原域名防 DNS rebinding）
-            pinned_ip = ips[0]
-            ip_netloc = f"[{pinned_ip}]:{port}" if ":" in pinned_ip else f"{pinned_ip}:{port}"
+        if use_proxy_mode and proxy_spec is not None:
+            # 代理模式交由代理端做远端 DNS 解析（HTTP CONNECT 域名 / SOCKS5h ATYP=3），避免本地 DNS 污染（127.0.0.1 / Fake-IP）误拦
+            target_netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
             if scheme == "https":
                 if proxy_spec.type == "http":
-                    # 通过 HTTP CONNECT 隧道直连已校验 IP，再以原域名做 TLS 握手与证书主机校验
                     try:
                         raw_c = http.client.HTTPConnection(proxy_spec.host, proxy_spec.port, timeout=timeout)
                         raw_c.connect()
-                        ct_hdrs: dict[str, str] = {"Host": ip_netloc}
+                        ct_hdrs: dict[str, str] = {"Host": target_netloc}
                         if proxy_spec.has_auth:
                             import base64
 
                             cred = base64.b64encode(f"{proxy_spec.user}:{proxy_spec.password}".encode("utf-8")).decode("ascii")
                             ct_hdrs["Proxy-Authorization"] = f"Basic {cred}"
-                        raw_c.putrequest("CONNECT", ip_netloc, skip_host=True)
+                        raw_c.putrequest("CONNECT", target_netloc, skip_host=True)
                         for hk, hv in ct_hdrs.items():
                             raw_c.putheader(hk, hv)
                         raw_c.endheaders()
@@ -245,7 +277,7 @@ def _open_import_response(
                     except Exception as exc:
                         raise TidyError(f"经 HTTP 代理连接失败 ({mask_import_url(cur_url)}): {exc}", status=502) from exc
                 else:
-                    # SOCKS5 代理通过 RFC1928 IP 型地址直连已校验 IP，再以原域名做 TLS 握手防 DNS rebinding
+                    # SOCKS5h：域名走 ATYP=0x03 远端解析，IP 字面量走 ATYP=0x01/0x04
                     try:
                         import struct as _st
 
@@ -263,9 +295,16 @@ def _open_import_response(
                                 aresp = raw_s.recv(2)
                                 if len(aresp) != 2 or aresp[1] != 0:
                                     raise TidyError("SOCKS5 代理认证失败", status=502)
-                            ip_obj = ipaddress.ip_address(pinned_ip)
-                            atyp = b"\x01" if ip_obj.version == 4 else b"\x04"
-                            raw_s.sendall(b"\x05\x01\x00" + atyp + ip_obj.packed + _st.pack("!H", port))
+                            try:
+                                ip_obj = ipaddress.ip_address(host)
+                                atyp = b"\x01" if ip_obj.version == 4 else b"\x04"
+                                addr_payload = atyp + ip_obj.packed
+                            except ValueError:
+                                hb = host.encode("idna")
+                                if len(hb) > 255:
+                                    raise TidyError("目标域名长度超限", status=400)
+                                addr_payload = b"\x03" + bytes([len(hb)]) + hb
+                            raw_s.sendall(b"\x05\x01\x00" + addr_payload + _st.pack("!H", port))
                             rh = raw_s.recv(4)
                             if len(rh) != 4 or rh[1] != 0:
                                 raise TidyError(f"SOCKS5 代理连接目标失败 (code={rh[1] if len(rh) > 1 else -1})", status=502)
@@ -291,7 +330,7 @@ def _open_import_response(
                         raise TidyError(f"经 SOCKS5 代理连接失败 ({mask_import_url(cur_url)}): {exc}", status=502) from exc
             elif proxy_spec.type == "http":
                 conn = http.client.HTTPConnection(proxy_spec.host, proxy_spec.port, timeout=timeout)
-                req_target = f"http://{ip_netloc}{path_q}"
+                req_target = f"http://{target_netloc}{path_q}"
                 if proxy_spec.has_auth:
                     import base64
 
@@ -522,6 +561,7 @@ def import_metadb_from_url(
     url: str,
     expected_sha256: str = "",
     use_proxy: bool = False,
+    extra_keep_files: Optional[set[str]] = None,
     progress_fn: Optional[Callable[[str, int, int, float, str], None]] = None,
     cancel_fn: Optional[Callable[[], bool]] = None,
     log: Callable[[str], None] = print,
@@ -676,6 +716,8 @@ def import_metadb_from_url(
             stats=final_stats,
         )
         keep_set = {final_name}
+        if extra_keep_files:
+            keep_set.update(x for x in extra_keep_files if x)
         if cfg.tidy.metadb.mode == "managed":
             if cfg.tidy.metadb.managed_file:
                 keep_set.add(cfg.tidy.metadb.managed_file)

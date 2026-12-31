@@ -38,6 +38,7 @@ SERIES_CATS: tuple[str, ...] = ("ANI", "DOC", "SHOW", "CHN", "HKG", "TWN", "JPN"
 SERIES_CAT_SET: frozenset[str] = frozenset(SERIES_CATS)
 
 TMDB_DIR_RE = re.compile(r"\{tmdb-(\d+)\}", re.I)
+DOUBAN_DIR_RE = re.compile(r"\{douban-(\d+)\}", re.I)
 SEASON_DIR_RE = re.compile(r"^(?:S(\d{1,3})|Season[ ._-]*(\d{1,3}))$", re.I)
 SPECIAL_DIR_RE = re.compile(r"^(?:Specials?|S00|Season[ ._-]*0+)$", re.I)
 
@@ -76,6 +77,28 @@ def extract_tmdb_id(name: str) -> Optional[int]:
         return val if val > 0 else None
     except ValueError:
         return None
+
+
+def extract_douban_id(name: str) -> Optional[int]:
+    m = DOUBAN_DIR_RE.search(str(name or ""))
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def extract_work_id(name: str) -> Optional[tuple[str, int]]:
+    """提取已整理作品目录的唯一标识键：优先 ('tmdb', id)，无 TMDB 时支持 ('douban', id)。"""
+    tid = extract_tmdb_id(name)
+    if tid is not None:
+        return ("tmdb", tid)
+    did = extract_douban_id(name)
+    if did is not None:
+        return ("douban", did)
+    return None
 
 
 def parse_season_dir_name(name: str) -> Optional[int]:
@@ -126,7 +149,16 @@ class SourceWorkUnit:
     tmdb_id: int
     media_kind: str  # movie | concert | tv
     series_cat: str  # '' for movie/concert, ANI..OTS for tv
+    douban_id: Optional[int] = None
     wrapper_trail: tuple[str, ...] = ()
+
+    @property
+    def work_key(self) -> tuple[str, int]:
+        if self.tmdb_id > 0:
+            return ("tmdb", int(self.tmdb_id))
+        if self.douban_id:
+            return ("douban", int(self.douban_id))
+        return ("tmdb", 0)
     videos: list[SourceFileEntry] = field(default_factory=list)
     subtitles: list[SourceFileEntry] = field(default_factory=list)
     extras: list[SourceFileEntry] = field(default_factory=list)
@@ -218,7 +250,7 @@ def discover_organized_works(
             nm = ch["name"].strip()
             if not nm or nm in SKIP_DIR_NAMES or nm.startswith("."):
                 continue
-            if extract_tmdb_id(nm) is not None:
+            if extract_work_id(nm) is not None:
                 has_tmdb_memo[key] = True
                 return True
             if _subtree_has_organized_work(ch["cid"], rem_depth - 1):
@@ -236,15 +268,17 @@ def discover_organized_works(
         is_single_root: bool = False,
     ) -> Optional[SourceWorkUnit]:
         w_name = work_dir["name"]
-        tid = extract_tmdb_id(w_name)
-        if tid is None:
+        wk = extract_work_id(w_name)
+        if wk is None:
             return None, []
+        tid = wk[1] if wk[0] == "tmdb" else 0
+        did = wk[1] if wk[0] == "douban" else extract_douban_id(w_name)
         w_cid = work_dir["cid"]
         subdir_cids: list[str] = [w_cid]
         raw_entries: list[tuple[dict[str, Any], tuple[str, ...], bool]] = []
         has_season_subdir = False
 
-        # BFS 遍历作品目录内部所有子目录与文件（P1-5 遇独立嵌套 {tmdb-ID} 子目录立刻截断，防合集目录被压成单部作品洗删）
+        # BFS 遍历作品目录内部所有子目录与文件（P1-5 遇独立嵌套 {tmdb-ID}/{douban-ID} 子目录立刻截断，防合集目录被压成单部作品洗删）
         nested_tmdb_dirs: list[dict[str, str]] = []
         stack: list[tuple[str, tuple[str, ...], bool]] = [(w_cid, (), False)]
         while stack:
@@ -254,8 +288,8 @@ def discover_organized_works(
             for sd in child_dirs.get(cur_c, ()):
                 sd_cid = sd["cid"]
                 sd_name = sd["name"]
-                sd_tid = extract_tmdb_id(sd_name)
-                if sd_tid is not None and sd_tid != tid:
+                sd_wk = extract_work_id(sd_name)
+                if sd_wk is not None and sd_wk != wk:
                     nested_tmdb_dirs.append(sd)
                     continue
                 subdir_cids.append(sd_cid)
@@ -380,6 +414,7 @@ def discover_organized_works(
             folder_name=w_name,
             cloud_path="/" + wpath.strip("/") if wpath else w_name,
             tmdb_id=tid,
+            douban_id=did,
             media_kind=media_kind,
             series_cat=eff_cat,
             wrapper_trail=wrapper_trail,
@@ -451,8 +486,8 @@ def discover_organized_works(
                 is_single_root=False,
             )
 
-    # 入口情况 1：用户直接右键了单个 `{tmdb-ID}` 作品目录
-    if scan_node is not None and extract_tmdb_id(scan_node["name"]) is not None:
+    # 入口情况 1：用户直接右键了单个 `{tmdb-ID}` 或 `{douban-ID}` 作品目录
+    if scan_node is not None and extract_work_id(scan_node["name"]) is not None:
         _emit_work_and_nested(
             scan_node,
             ctx_kind=init_kind,
@@ -510,8 +545,8 @@ def discover_organized_works(
                 })
                 continue
 
-            # 1) 命中 {tmdb-ID} 作品目录 -> 直接采集（若内含独立 {tmdb-ID} 合集子目录则自动拆分）
-            if extract_tmdb_id(dname) is not None:
+            # 1) 命中 {tmdb-ID} 或 {douban-ID} 作品目录 -> 直接采集（若内含独立合集子目录则自动拆分）
+            if extract_work_id(dname) is not None:
                 _emit_work_and_nested(d, ctx_kind=ctx_kind, ctx_cat=ctx_cat, wrapper_trail=trail)
                 continue
 
@@ -674,9 +709,19 @@ def _auto_derive_emby_routes(enabled_infos: list[dict[str, Any]]) -> dict[str, A
         if "best" in nm_l or tail_l in ("#best", "best"):
             series_extra.append(m["name"])
 
+    # 无 TMDB（纯豆瓣 NFO）电影目标：自动识别名称或路径含 tmdbnot / no_tmdb / douban 的映射
+    douban_movie_auto = ""
+    for m in movie_maps:
+        nm_l = m["name"].lower()
+        cl_l = str(m["cloud"] or "").rstrip("/").lower()
+        if any(tok in nm_l or tok in cl_l for tok in ("tmdbnot", "no_tmdb", "notmdb", "douban")):
+            douban_movie_auto = m["name"]
+            break
+
     return {
         "movie_target_mapping": movie_target,
         "movie_compare_mappings": movie_compare,
+        "douban_movie_target": douban_movie_auto,
         "concert_target_mapping": concert_target,
         "concert_compare_mappings": concert_compare,
         "series_target_mappings": series_targets,
@@ -762,6 +807,28 @@ def resolve_effective_merge_config(
     custom_cid = str(ov.get("custom_folder_cid") if "custom_folder_cid" in ov else mg.custom_folder_cid or "").strip()
     custom_path = str(ov.get("custom_folder_path") if "custom_folder_path" in ov else mg.custom_folder_path or "").strip()
 
+    # 解析无 TMDB（{douban-ID} + NFO）电影独立目标：支持填 Emby 映射名或 115 云端路径；
+    # 若填的路径已对应某个启用 Emby 映射，自动升级绑定为该映射（享受实时 STRM + Emby 局部刷新）
+    raw_db_tgt = str(
+        ov.get("douban_movie_target")
+        if "douban_movie_target" in ov
+        else (mg.douban_movie_target or auto.get("douban_movie_target") or "")
+    ).strip()
+    douban_movie_target_mapping = ""
+    douban_movie_target_cloud = ""
+    if raw_db_tgt:
+        if raw_db_tgt in enabled_names:
+            douban_movie_target_mapping = raw_db_tgt
+        else:
+            norm_raw = "/" + raw_db_tgt.strip("/")
+            for info in enabled_infos:
+                cl_norm = "/" + str(info.get("cloud") or "").strip("/")
+                if cl_norm != "/" and cl_norm.lower() == norm_raw.lower():
+                    douban_movie_target_mapping = info["name"]
+                    break
+            if not douban_movie_target_mapping:
+                douban_movie_target_cloud = norm_raw if raw_db_tgt.startswith("/") else raw_db_tgt
+
     coexist_policy = str(ov.get("coexist_policy") or mg.coexist_policy or "target").strip().lower()
     if coexist_policy not in ("target", "existing"):
         coexist_policy = "target"
@@ -782,6 +849,9 @@ def resolve_effective_merge_config(
         "has_emby_mappings": bool(enabled_infos),
         "movie_target_mapping": movie_target,
         "movie_compare_mappings": movie_compare,
+        "douban_movie_target": raw_db_tgt,
+        "douban_movie_target_mapping": douban_movie_target_mapping,
+        "douban_movie_target_cloud": douban_movie_target_cloud,
         "concert_target_mapping": concert_target,
         "concert_compare_mappings": concert_compare,
         "series_target_mappings": series_targets,
@@ -806,7 +876,7 @@ def resolve_effective_merge_config(
 def collect_involved_emby_mappings(eff_cfg: Mapping[str, Any]) -> list[str]:
     """收集当前 Emby 合并路由涉及的所有映射名称（去重保序）。"""
     out: list[str] = []
-    for key in ("movie_target_mapping", "concert_target_mapping", "series_default_mapping"):
+    for key in ("movie_target_mapping", "douban_movie_target_mapping", "concert_target_mapping", "series_default_mapping"):
         v = str(eff_cfg.get(key) or "").strip()
         if v and v not in out:
             out.append(v)
@@ -943,6 +1013,8 @@ __all__ = [
     "SourceWorkUnit",
     "SourceDiscoveryResult",
     "extract_tmdb_id",
+    "extract_douban_id",
+    "extract_work_id",
     "parse_season_dir_name",
     "normalize_qdir_name",
     "discover_organized_works",

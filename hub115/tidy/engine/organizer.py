@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 from .config import TidyConfig
 from .mediafs import MediaFS, Sha1Provider
+from .mediainfo_hint import format_media_hint_tag
 from .plan_io import (
     LOCK_FILENAME,
     NullLock,
@@ -96,8 +97,15 @@ def _file_size(p: str, fs: Any = None) -> int:
     return fs.getsize(p)
 
 
-def _is_excluded(name: str, exclude_patterns: list[str], include_unmatched: bool = False) -> bool:
-    if name in (REVIEW_DIR, "tidy_reports", LOCK_FILENAME) or name.startswith("."):
+def _is_excluded(
+    name: str,
+    exclude_patterns: list[str],
+    include_unmatched: bool = False,
+    include_review: bool = False,
+) -> bool:
+    if name in ("tidy_reports", LOCK_FILENAME) or name.startswith("."):
+        return True
+    if name == REVIEW_DIR and not include_review:
         return True
     if name == UNMATCHED_DIR and not include_unmatched:
         return True
@@ -197,6 +205,7 @@ def discover_media_units(
     root_dir: str,
     exclude_patterns: list[str] = (),
     include_unmatched: bool = False,
+    include_review: bool = False,
     fs: Any = None,
 ) -> list[dict[str, Any]]:
     """
@@ -213,14 +222,14 @@ def discover_media_units(
     for dp, dnames, fnames in fs.walk(abs_root):
         kept_dirs = []
         for d in sorted(dnames):
-            if not _is_excluded(d, exclude_patterns, include_unmatched):
+            if not _is_excluded(d, exclude_patterns, include_unmatched, include_review):
                 kept_dirs.append(d)
         dnames[:] = kept_dirs  # 原地裁剪子树
         tree_dirs[dp] = [(d, os.path.join(dp, d)) for d in kept_dirs]
         kept_files = []
         direct_has_vid = False
         for f in sorted(fnames):
-            if _is_excluded(f, exclude_patterns, include_unmatched):
+            if _is_excluded(f, exclude_patterns, include_unmatched, include_review):
                 continue
             fp = os.path.join(dp, f)
             kept_files.append((f, fp))
@@ -736,6 +745,7 @@ def _analyze_unit(
     ignore_neg_cache: bool = False,
     sha1_provider: Optional[Sha1Provider] = None,
     fs: Any = None,
+    media_info_map: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     files = _scan_unit_files(unit, fs=fs)
     init_type = _detect_unit_type(unit, files, only_mode)
@@ -894,6 +904,7 @@ def _analyze_unit(
                 item_res["label"] = f"{label} [{tag_lbl}:{res_l0.title_best}]"
                 item_res["videos"] = g_vids
                 item_res["subs"] = g_subs
+                item_res["files"] = list(g_vids) + list(g_subs)
                 item_res["extras"] = []
                 item_res["junk"] = []
                 item_res["others"] = []
@@ -944,10 +955,13 @@ def _analyze_unit(
             imdb_id = nfo_imdb
             imdb_from_nfo = True
 
+        from_review = (rel_chain.replace("\\", "/").split("/")[0] == REVIEW_DIR)
+
         old_tid = None
         dir_tvdb = None
         dir_douban = None
-        if unit["kind"] == "dir" and is_single_unit:
+        # 重扫 _review/ 时忽略原高风险猜测目录名上的旧 ID 与译名，仅按真实视频文件名/NFO/指纹重新识别
+        if unit["kind"] == "dir" and is_single_unit and not from_review:
             m = TMDB_ID_DIR_RE.search(label)
             if m:
                 old_tid = int(m.group(1))
@@ -963,11 +977,11 @@ def _analyze_unit(
 
         queries = build_queries(vnames)
         effective_dir_label = parent_label or label
-        if unit["kind"] == "dir" and not old_tid and is_single_unit:
+        if unit["kind"] == "dir" and not old_tid and is_single_unit and not from_review:
             queries = merge_queries_with_dir_year(queries, effective_dir_label)
         elif not queries and unit["kind"] == "dir":
             queries = build_queries([effective_dir_label])
-        elif parent_label and not old_tid:
+        elif parent_label and not old_tid and not from_review:
             queries = merge_queries_with_dir_year(queries, parent_label)
 
         is_rerelease = any(parse_release(s).get("is_rerelease") for s in ([effective_dir_label] + vnames[:2]))
@@ -999,6 +1013,13 @@ def _analyze_unit(
             )
         )
 
+        cl_mi: Optional[dict[str, Any]] = None
+        if media_info_map:
+            for vp_m, _, _ in sorted(cl_vids, key=lambda x: -x[2]):
+                if vp_m in media_info_map and media_info_map[vp_m]:
+                    cl_mi = media_info_map[vp_m]
+                    break
+
         resolved: Optional[ResolvedMedia] = resolver.resolve(
             initial_type=cl_type,
             queries=queries,
@@ -1016,6 +1037,7 @@ def _analyze_unit(
             has_multi_ep_evidence=has_multi_ep_evidence,
             has_tv_hint=has_tv_hint,
             has_sp_hint=has_sp_hint,
+            media_info=cl_mi,
         )
 
         item_res = dict(base_res)
@@ -1026,19 +1048,25 @@ def _analyze_unit(
         item_res["primary_query_key"] = norm(queries[0][0]) if queries else ""
         item_res["has_id_anchor"] = bool(imdb_id or old_tid or tvdb_id)
         if not is_single_unit:
+            item_res["files"] = list(cl_vids) + list(cl_subs)
             item_res["extras"] = []
             item_res["junk"] = []
             item_res["others"] = []
         item_res["resolved"] = resolved
         if resolved is None:
             item_res["status"] = "unmatched"
-            item_res["note"] = "离线库与在线 API 均未高置信命中"
+            mi_tag_u = format_media_hint_tag(cl_mi)
+            item_res["note"] = f"离线库与在线 API 均未高置信命中 [{mi_tag_u}]" if mi_tag_u else "离线库与在线 API 均未高置信命中"
         else:
             if resolved.media_type == "movie" and not resolved.is_concert:
                 raw_gs = [g.get("name") for g in ((resolved.raw_tmdb or {}).get("genres") or []) if isinstance(g, dict)]
                 raw_gids = [g.get("id") for g in ((resolved.raw_tmdb or {}).get("genres") or []) if isinstance(g, dict)]
                 if not raw_gs and resolver.meta.enabled:
-                    mrec_c = resolver.meta.get_by_tmdb(resolved.tmdb_id, "movie")
+                    mrec_c = (
+                        resolver.meta.get_by_tmdb(resolved.tmdb_id, "movie")
+                        if resolved.tmdb_id
+                        else (resolver.meta.get_by_douban(resolved.douban_id, "movie") if resolved.douban_id else None)
+                    )
                     if mrec_c:
                         raw_gs = list(mrec_c.get("genres") or [])
                 if detect_is_concert(
@@ -1068,10 +1096,14 @@ def _analyze_unit_safe(
     ignore_neg_cache: bool = False,
     sha1_provider: Optional[Sha1Provider] = None,
     fs: Any = None,
+    media_info_map: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """单单元异常隔离包装：任何单元解析报错仅标记为 error 并原地保留，绝不中断整轮任务。"""
     try:
-        return _analyze_unit(cfg, resolver, unit, scan_root, only_mode, ignore_neg_cache, sha1_provider, fs=fs)
+        return _analyze_unit(
+            cfg, resolver, unit, scan_root, only_mode, ignore_neg_cache, sha1_provider,
+            fs=fs, media_info_map=media_info_map,
+        )
     except Exception as exc:
         lbl = os.path.basename(unit.get("path") or "unknown")
         return [{
@@ -1167,6 +1199,7 @@ def run_tidy(
     only_mode: Optional[str] = None,
     exclude_patterns: list[str] = (),
     include_unmatched: bool = False,
+    include_review: bool = False,
     ignore_neg_cache: bool = False,
     save_report: bool = False,
     save_plan: bool = False,
@@ -1177,6 +1210,7 @@ def run_tidy(
     report_dir: Optional[str] = None,
     sink_fn: Optional[Any] = None,
     nfo_prefetch_fn: Optional[Any] = None,
+    mediainfo_prefetch_fn: Optional[Any] = None,
     plan_extra: Optional[dict[str, Any]] = None,
     plan_filename: Optional[str] = None,
     display_scan_root: str = "",
@@ -1193,7 +1227,7 @@ def run_tidy(
     movie_root = os.path.join(dest_root, cfg.movie_root_name)
     concert_root = os.path.join(dest_root, cfg.concert_root_name)
     series_root = os.path.join(dest_root, cfg.series_root_name)
-    eff_ignore_neg = bool(ignore_neg_cache or include_unmatched)
+    eff_ignore_neg = bool(ignore_neg_cache or include_unmatched or include_review)
     eff_report_dir = report_dir or os.path.join(dest_root, "tidy_reports")
 
     lines: list[str] = []
@@ -1206,7 +1240,11 @@ def run_tidy(
     lock_ctx = lock if lock is not None else NullLock()
     with lock_ctx:
         units = discover_media_units(
-            scan_root, exclude_patterns=exclude_patterns, include_unmatched=include_unmatched, fs=fs
+            scan_root,
+            exclude_patterns=exclude_patterns,
+            include_unmatched=include_unmatched,
+            include_review=include_review,
+            fs=fs,
         )
 
         mode_txt = f"正式执行 (--apply | run_id={run_id})" if apply else "只读预览 (加 --apply 或 --apply-plan 才会移动文件与回写主库)"
@@ -1226,22 +1264,26 @@ def run_tidy(
         emit("-" * w)
 
         if progress_fn is not None:
-            progress_fn("resolve", 0, len(units), f"已发现 {len(units)} 个待识别单元")
+            progress_fn("resolve", 0, len(units), f"正在刮削识别 0/{len(units)}…")
         results: list[dict[str, Any]] = []
+        last_log_t = time.monotonic()
         with ThreadPoolExecutor(max_workers=max(1, cfg.max_workers)) as ex:
             futs = [
                 ex.submit(_analyze_unit_safe, cfg, resolver, u, scan_root, only_mode, eff_ignore_neg, sha1_provider, fs)
                 for u in units
             ]
+            prog_step = 1 if len(futs) <= 60 else 5
             for i, fut in enumerate(as_completed(futs), 1):
                 if cancel_fn is not None and cancel_fn():
                     for f in futs:
                         f.cancel()
                     raise TidyCancelledError("整理预览已取消")
                 results.extend(fut.result())
-                if progress_fn is not None and (i % 5 == 0 or i == len(futs)):
-                    progress_fn("resolve", i, len(futs), f"刮削识别 {i}/{len(futs)}")
-                if i % 100 == 0 or i == len(futs):
+                if progress_fn is not None and (i % prog_step == 0 or i == len(futs)):
+                    progress_fn("resolve", i, len(futs), f"刮削识别 {i}/{len(futs)} ({time.time() - t0:.0f}s)")
+                now_m = time.monotonic()
+                if i % 20 == 0 or i == len(futs) or (now_m - last_log_t) >= 8.0:
+                    last_log_t = now_m
                     print(f"  [刮削进度] {i}/{len(futs)} ({time.time() - t0:.1f}s)", flush=True)
 
         # 可选二轮 NFO 按需预取（115 模式加 --p115-read-nfo 时：仅对 unmatched/review 单元在主线程串行拉 NFO 重刮）
@@ -1270,6 +1312,55 @@ def run_tidy(
                             kept_results.extend(fut.result())
                     results = kept_results
 
+        # 可选二轮 MediaInfo 按需深度消歧（仅对首轮 review / unmatched 单元探测代表视频片长/音轨/内嵌标题后重分析）
+        if mediainfo_prefetch_fn is not None:
+            mi_unit_order: list[tuple[int, int, dict[str, Any], tuple[str, int]]] = []
+            seen_mi_uids: set[int] = set()
+            for r in results:
+                if r["status"] not in ("review", "unmatched") or not r.get("videos") or r.get("unit_raw") is None:
+                    continue
+                uid_obj = id(r["unit_raw"])
+                if uid_obj in seen_mi_uids:
+                    continue
+                seen_mi_uids.add(uid_obj)
+                main_vid = max(r["videos"], key=lambda x: x[2])
+                # 优先探测 _review 歧义项（片长/音轨消歧收益最高），再探测 _unmatched
+                prio = 0 if r["status"] == "review" else 1
+                mi_unit_order.append((prio, len(mi_unit_order), r["unit_raw"], (main_vid[0], int(main_vid[2] or 0))))
+            if mi_unit_order:
+                mi_unit_order.sort(key=lambda x: (x[0], x[1]))
+                probe_targets = [x[3] for x in mi_unit_order]
+                if progress_fn is not None:
+                    progress_fn("mediainfo", 0, len(probe_targets), f"准备 MediaInfo 复核 {len(probe_targets)} 个待定单元…")
+                mi_map = mediainfo_prefetch_fn(probe_targets) or {}
+                if mi_map:
+                    mi_retry_ids: set[int] = set()
+                    mi_retry_units: list[dict[str, Any]] = []
+                    for _, _, u_raw, (vp_m, _) in mi_unit_order:
+                        if vp_m in mi_map and mi_map[vp_m]:
+                            mi_retry_ids.add(id(u_raw))
+                            mi_retry_units.append(u_raw)
+                    if mi_retry_units:
+                        emit(f" [MediaInfo 辅助消歧] 探测到 {len(mi_retry_units)} 个待定单元媒体信息，正在结合片长/音轨/内嵌标题二次识别...")
+                        kept_mi = [r for r in results if id(r.get("unit_raw")) not in mi_retry_ids]
+                        with ThreadPoolExecutor(max_workers=max(1, cfg.max_workers)) as ex:
+                            futs_mi = [
+                                ex.submit(
+                                    _analyze_unit_safe, cfg, resolver, u, scan_root, only_mode, True,
+                                    sha1_provider, fs, mi_map,
+                                )
+                                for u in mi_retry_units
+                            ]
+                            for idx_mi, fut in enumerate(as_completed(futs_mi), 1):
+                                if cancel_fn is not None and cancel_fn():
+                                    for f in futs_mi:
+                                        f.cancel()
+                                    raise TidyCancelledError("整理预览已取消")
+                                kept_mi.extend(fut.result())
+                                if progress_fn is not None:
+                                    progress_fn("mediainfo", idx_mi, len(futs_mi), f"MediaInfo 二次识别 {idx_mi}/{len(futs_mi)}")
+                        results = kept_mi
+
         _arbitrate_cross_unit_consistency(results)
         results.sort(key=lambda r: r["label"])
 
@@ -1294,8 +1385,8 @@ def run_tidy(
             if planned_dest_dirs:
                 fs.prepare_destinations(planned_dest_dirs)
 
-        # ---------- 预计算同一电影 tmdb_id 下多段视频的 Emby -part1/-part2 堆叠命名 ----------
-        movie_group_entries: dict[int, list[tuple[str, str]]] = defaultdict(list)
+        # ---------- 预计算同一电影 work_key (tmdb/douban) 下多段视频的 Emby -part1/-part2 堆叠命名 ----------
+        movie_group_entries: dict[Any, list[tuple[str, str]]] = defaultdict(list)
         movie_base_fn: dict[str, str] = {}
         for r in results:
             res: Optional[ResolvedMedia] = r.get("resolved")
@@ -1317,7 +1408,7 @@ def run_tidy(
                         if cfg.align_movie_year and res.year:
                             cand_fn = align_movie_filename_year(cand_fn, res.year, res.title_hints)
                     movie_base_fn[vp] = cand_fn
-                    movie_group_entries[res.tmdb_id].append((vp, cand_fn))
+                    movie_group_entries[res.work_key].append((vp, cand_fn))
 
         movie_part_rename: dict[str, str] = {}
         for tid_m, entries in movie_group_entries.items():
@@ -1379,13 +1470,13 @@ def run_tidy(
                             pass
                 return found
 
-            # 1) 电影自动洗版（按 tmdb_id 汇总本轮全部新片 + 目标电影目录既有老片）
-            movie_wash_groups: dict[int, tuple[ResolvedMedia, list[dict[str, Any]]]] = {}
+            # 1) 电影自动洗版（按 work_key 汇总本轮全部新片 + 目标电影目录既有老片）
+            movie_wash_groups: dict[Any, tuple[ResolvedMedia, list[dict[str, Any]]]] = {}
             for r in results:
                 res_m: Optional[ResolvedMedia] = r.get("resolved")
                 if r["status"] not in ("ok", "fixed") or not res_m or res_m.media_type != "movie":
                     continue
-                _, grp = movie_wash_groups.setdefault(res_m.tmdb_id, (res_m, []))
+                _, grp = movie_wash_groups.setdefault(res_m.work_key, (res_m, []))
                 for vp, _, sz in r["videos"]:
                     orig_fn = os.path.basename(vp)
                     cand_fn = movie_part_rename.get(vp) or movie_base_fn.get(vp) or orig_fn
@@ -1589,11 +1680,20 @@ def run_tidy(
                 for fp, rel, sz in r["files"]:
                     sub_rel = rel if r["kind"] == "dir" else os.path.basename(fp)
                     _plan_op(cur_ops, fp, os.path.join(park_base, sub_rel), "未匹配保护", act="park", src_size=sz, dup_bucket=cur_dups)
-                if cur_ops:
-                    unit_ops_list.append({
-                        "label": r["label"], "tmdb_id": None, "source_layer": "", "resolved": None, "ops": cur_ops,
-                        "ui": {"kind": "unmatched", "status": "unmatched", "category": "unmatched", "folder_name": safe_name(r["label"]), "title": r["label"], "year": None, "risks": [], "fatal_risks": [], "is_concert": False, "source_layer": "", "note": r.get("note", "")},
-                    })
+                sample_files = [
+                    {"rel": os.path.relpath(fp, scan_root).replace("\\", "/"), "size": int(sz or 0)}
+                    for fp, _, sz in r["files"][:8]
+                ]
+                unit_ops_list.append({
+                    "label": r["label"], "tmdb_id": None, "source_layer": "", "resolved": None, "ops": cur_ops,
+                    "ui": {
+                        "kind": "unmatched", "status": "unmatched", "category": "unmatched",
+                        "folder_name": safe_name(r["label"]), "title": r["label"], "year": None,
+                        "risks": [], "fatal_risks": [], "is_concert": False, "source_layer": "",
+                        "note": r.get("note", ""), "in_place": not cur_ops,
+                        "file_count": len(r["files"]), "sample_files": sample_files,
+                    },
+                })
                 continue
 
             res: ResolvedMedia = r["resolved"]
@@ -1603,24 +1703,34 @@ def run_tidy(
                 for fp, rel, sz in r["files"]:
                     sub_rel = rel if r["kind"] == "dir" else os.path.basename(fp)
                     _plan_op(cur_ops, fp, os.path.join(rev_base, sub_rel), f"待人工复核({';'.join(res.risks)})", act="review", src_size=sz, dup_bucket=cur_dups)
-                if cur_ops:
-                    unit_ops_list.append({
-                        "label": r["label"], "tmdb_id": res.tmdb_id, "source_layer": res.source_layer, "resolved": None, "ops": cur_ops,
-                        "ui": {"kind": res.media_type, "status": "review", "category": "review", "folder_name": res.folder_name, "title": res.title_best, "year": res.year, "risks": list(res.risks or []), "fatal_risks": list(res.fatal_risks or []), "is_concert": bool(res.is_concert), "source_layer": res.source_layer, "note": res.note or ""},
-                    })
+                sample_files = [
+                    {"rel": os.path.relpath(fp, scan_root).replace("\\", "/"), "size": int(sz or 0)}
+                    for fp, _, sz in r["files"][:8]
+                ]
+                unit_ops_list.append({
+                    "label": r["label"], "tmdb_id": res.tmdb_id, "source_layer": res.source_layer, "resolved": None, "ops": cur_ops,
+                    "ui": {
+                        "kind": res.media_type, "status": "review", "category": "review",
+                        "folder_name": res.folder_name, "title": res.title_best, "year": res.year,
+                        "risks": list(res.risks or []), "fatal_risks": list(res.fatal_risks or []),
+                        "is_concert": bool(res.is_concert), "source_layer": res.source_layer,
+                        "note": res.note or "", "in_place": not cur_ops,
+                        "file_count": len(r["files"]), "sample_files": sample_files,
+                    },
+                })
                 continue
 
             if st == "fixed":
                 fixed_notes.append((r["label"], res))
 
-            # --- 电影 / 演唱会：平铺输出到 <out>/电影/ 或 <out>/演唱会/<片名 (年份) {tmdb-ID}>/ ---
+            # --- 电影 / 演唱会：平铺输出到 <out>/电影/ 或 <out>/演唱会/<片名 (年份) {tmdb-ID|douban-ID}>/ ---
             if res.media_type == "movie":
                 if res.is_concert:
-                    concerts_seen[res.tmdb_id] = res
+                    concerts_seen[res.work_key] = res
                     movie_dir = os.path.join(concert_root, res.folder_name)
                     m_tag = cfg.concert_root_name
                 else:
-                    movies_seen[res.tmdb_id] = res
+                    movies_seen[res.work_key] = res
                     movie_dir = os.path.join(movie_root, res.folder_name)
                     m_tag = cfg.movie_root_name
                 vid_stem_map: dict[str, str] = {}
@@ -1706,9 +1816,9 @@ def run_tidy(
             else:
                 cat_dir = res.series_category if res.series_category in VALID_SERIES_CATS else "OTS"
                 res.series_category = cat_dir
-                if res.tmdb_id not in series_seen:
+                if res.work_key not in series_seen:
                     cat_counts[cat_dir] += 1
-                series_seen[res.tmdb_id] = res
+                series_seen[res.work_key] = res
                 show_dir = os.path.join(series_root, cat_dir, res.folder_name)
 
                 tv_plan = r.get("tv_file_plan") or _precompute_tv_file_plan(
@@ -1802,10 +1912,10 @@ def run_tidy(
                         cur_ops.append(op_del)
                         all_ops_flat.append(op_del)
 
-            # 构造离线库实时沉淀所需的结构化元信息（仅零风险且非跨单元启发式对齐的定案单元）
+            # 构造离线库实时沉淀所需的结构化元信息（仅零风险、带 TMDB ID 且非跨单元启发式对齐的定案单元）
             sink_meta = None
             is_heuristic_aligned = (res.note or "").startswith("[跨单元一致性对齐]")
-            if not res.risks and not res.fatal_risks and res.status in ("ok", "fixed") and not is_heuristic_aligned:
+            if res.tmdb_id and not res.risks and not res.fatal_risks and res.status in ("ok", "fixed") and not is_heuristic_aligned:
                 sink_meta = {
                     "unit_label": r["label"],
                     "dir_label": r.get("dir_label") or "",
@@ -1829,8 +1939,10 @@ def run_tidy(
             unit_ops_list.append({
                 "label": r["label"],
                 "tmdb_id": res.tmdb_id,
+                "douban_id": res.douban_id,
                 "source_layer": res.source_layer,
                 "resolved": res,
+                "nfo_meta": res.nfo_meta,
                 "sink_meta": sink_meta,
                 "dup_in_library": cur_dups,
                 "ops": cur_ops,
@@ -1841,6 +1953,8 @@ def run_tidy(
                     "folder_name": res.folder_name,
                     "title": res.title_best,
                     "year": res.year,
+                    "douban_id": res.douban_id,
+                    "has_nfo": bool(res.nfo_meta),
                     "risks": list(res.risks or []),
                     "fatal_risks": list(res.fatal_risks or []),
                     "is_concert": bool(res.is_concert),

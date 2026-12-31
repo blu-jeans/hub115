@@ -427,6 +427,7 @@ def summarize_mediainfo_json(
         "duration_text": _fmt_duration(dur_sec),
         "overall_bitrate": overall_br,
         "title": _as_str(general_tr.get("Title") or general_tr.get("Movie")),
+        "encoded_date": _as_str(general_tr.get("Encoded_Date") or general_tr.get("Tagged_Date")),
         "chapters": chapter_count,
     }
 

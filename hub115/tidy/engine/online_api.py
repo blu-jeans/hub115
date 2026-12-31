@@ -17,11 +17,34 @@ _DOUBAN_REGION_MAP = [
     ("中国香港", "HK"), ("香港", "HK"),
     ("中国大陆", "CN"), ("中国", "CN"),
     ("韩国", "KR"), ("日本", "JP"), ("泰国", "TH"),
-    ("美国", "US"), ("英国", "GB"), ("加拿大", "CA"), ("澳大利亚", "AU"),
+    ("美国", "US"), ("英国", "GB"), ("加拿大", "CA"), ("澳大利亚", "AU"), ("新西兰", "NZ"),
     ("德国", "DE"), ("法国", "FR"), ("西班牙", "ES"), ("意大利", "IT"),
+    ("俄罗斯", "RU"), ("苏联", "SU"), ("乌克兰", "UA"), ("波兰", "PL"), ("捷克", "CZ"),
+    ("瑞典", "SE"), ("丹麦", "DK"), ("挪威", "NO"), ("芬兰", "FI"), ("冰岛", "IS"),
+    ("荷兰", "NL"), ("比利时", "BE"), ("瑞士", "CH"), ("奥地利", "AT"), ("爱尔兰", "IE"),
+    ("希腊", "GR"), ("葡萄牙", "PT"), ("匈牙利", "HU"), ("罗马尼亚", "RO"),
+    ("印度尼西亚", "ID"), ("印尼", "ID"), ("印度", "IN"), ("伊朗", "IR"), ("土耳其", "TR"),
+    ("越南", "VN"), ("菲律宾", "PH"), ("马来西亚", "MY"), ("新加坡", "SG"),
+    ("墨西哥", "MX"), ("巴西", "BR"), ("阿根廷", "AR"), ("以色列", "IL"), ("南非", "ZA"),
 ]
+_DOUBAN_SKIP_CODE_RE = re.compile(r"^[a-z]{2,6}[-_]\d{4,}$", re.I)
 
 _SAFE_ALIAS_LANGS = {"zh", "en", "ja", "ko", "cn"}
+_LEADING_EN_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+(.+)$", re.I)
+
+
+def _strip_leading_en_article(query: str) -> str:
+    """当纯英文片名以 The/A/An 开头且 TMDB 检索无结果时，剥离句首冠词用于二次兜底检索。"""
+    q = (query or "").strip()
+    if not q or RE_CJK.search(q):
+        return ""
+    m = _LEADING_EN_ARTICLE_RE.match(q)
+    if not m:
+        return ""
+    rest = m.group(1).strip()
+    if len(norm(rest)) < 4:
+        return ""
+    return rest
 
 
 class TMDBClient:
@@ -165,14 +188,19 @@ class TMDBClient:
         return self.get(f"/find/{int(tvdb_id)}", external_source="tvdb_id", language=self.language) or {}
 
     def search_movie(
-        self, query: str, year: Optional[int] = None, language: str = "en-US", page: int = 1
+        self,
+        query: str,
+        year: Optional[int] = None,
+        language: str = "en-US",
+        page: int = 1,
+        include_adult: bool = False,
     ) -> list[dict]:
         eff_q = to_simplified(query) if (str(language or "").lower().startswith("zh") and RE_CJK.search(query or "")) else query
         params: dict[str, Any] = {
             "query": eff_q,
             "year": year,
             "language": language,
-            "include_adult": "false",
+            "include_adult": "true" if include_adult else "false",
         }
         if page > 1:
             params["page"] = page
@@ -182,6 +210,12 @@ class TMDBClient:
             params["query"] = query
             data2 = self.get("/search/movie", **params)
             res = (data2 or {}).get("results", [])
+        if not res and page == 1:
+            stripped_art = _strip_leading_en_article(query)
+            if stripped_art:
+                p_art = dict(params, query=stripped_art)
+                data3 = self.get("/search/movie", **p_art)
+                res = (data3 or {}).get("results", [])
         return res
 
     def search_tv(
@@ -191,12 +225,13 @@ class TMDBClient:
         language: str = "en-US",
         page: int = 1,
         use_any_air_year: bool = False,
+        include_adult: bool = False,
     ) -> list[dict]:
         eff_q = to_simplified(query) if (str(language or "").lower().startswith("zh") and RE_CJK.search(query or "")) else query
         params: dict[str, Any] = {
             "query": eff_q,
             "language": language,
-            "include_adult": "false",
+            "include_adult": "true" if include_adult else "false",
         }
         if year is not None:
             if use_any_air_year:
@@ -211,6 +246,12 @@ class TMDBClient:
             params["query"] = query
             data2 = self.get("/search/tv", **params)
             res = (data2 or {}).get("results", [])
+        if not res and page == 1:
+            stripped_art = _strip_leading_en_article(query)
+            if stripped_art:
+                p_art = dict(params, query=stripped_art)
+                data3 = self.get("/search/tv", **p_art)
+                res = (data3 or {}).get("results", [])
         return res
 
     def movie_details(self, tmdb_id: int) -> Optional[dict]:
@@ -315,12 +356,12 @@ class TMDBClient:
 
 
 class DoubanClient:
-    """轻量豆瓣在线复核器（带地区精准解析、标题相似度门槛与温和限频）。"""
+    """轻量豆瓣在线复核器（带持久化响应缓存、地区精准解析、403/429 限频熔断与温和限频）。"""
 
     REXXAR_SEARCH = "https://m.douban.com/rexxar/api/v2/search"
     IMDB_API = "https://api.douban.com/v2/movie/imdb/"
 
-    def __init__(self, api_key: str = "", proxy: str = "", enabled: bool = True):
+    def __init__(self, api_key: str = "", proxy: str = "", enabled: bool = True, cache_db_path: str = ""):
         self.api_key = (api_key or "").strip()
         self.proxy = (proxy or "").strip()
         self.enabled = bool(enabled)
@@ -329,9 +370,15 @@ class DoubanClient:
         self._last_req = 0.0
         self._local = threading.local()
         self._mem_cache: dict[str, Any] = {}
+        self._disk_cache = TMDBPersistentCache(cache_db_path) if cache_db_path else None
         self.api_calls = 0
+        self.cache_hits = 0
+        self.rate_limited = False
+        self._consec_block = 0
 
     def close(self) -> None:
+        if self._disk_cache is not None:
+            self._disk_cache.close()
         for s in list(getattr(self, "_all_sessions", ())):
             try:
                 s.close()
@@ -358,7 +405,7 @@ class DoubanClient:
 
     def _throttle(self) -> None:
         with self._req_lock:
-            wait = 0.42 - (time.time() - self._last_req)
+            wait = 1.1 - (time.time() - self._last_req)
             if wait > 0:
                 time.sleep(wait)
             self._last_req = time.time()
@@ -387,20 +434,43 @@ class DoubanClient:
     def search_subjects(self, query: str) -> list[dict[str, Any]]:
         if not self.enabled or not query:
             return []
-        ck = f"rexxar:{query.strip().lower()}"
+        ck = f"douban:rexxar:{query.strip().lower()}"
         with self._lock:
             if ck in self._mem_cache:
+                self.cache_hits += 1
                 return self._mem_cache[ck] or []
 
+        if self._disk_cache is not None and self._disk_cache.enabled:
+            disk_val = self._disk_cache.get(ck, "/douban/rexxar")
+            if disk_val is not SENTINEL_MISS and isinstance(disk_val, list):
+                with self._lock:
+                    self._mem_cache[ck] = disk_val
+                    self.cache_hits += 1
+                return disk_val
+
+        if self.rate_limited:
+            return []
+
         self._throttle()
+        if self.rate_limited:
+            return []
         items = []
         ok_cache = False
         try:
             r = self._session().get(self.REXXAR_SEARCH, params={"q": query, "type": "movie"}, timeout=12)
             with self._lock:
                 self.api_calls += 1
+            if r.status_code in (403, 429):
+                with self._lock:
+                    self._consec_block += 1
+                    if self._consec_block >= 2 and not self.rate_limited:
+                        self.rate_limited = True
+                        print(f"[警告] 豆瓣搜索触发限频/需登录 (HTTP {r.status_code})，本轮暂停豆瓣在线复核以避免持续空打。")
+                return []
             if r.status_code == 200:
                 ok_cache = True
+                with self._lock:
+                    self._consec_block = 0
                 raw_items = ((r.json() or {}).get("subjects") or {}).get("items") or []
                 for it in raw_items:
                     tt = it.get("target_type")
@@ -427,6 +497,8 @@ class DoubanClient:
         if ok_cache:
             with self._lock:
                 self._mem_cache[ck] = items
+            if self._disk_cache is not None and self._disk_cache.enabled:
+                self._disk_cache.put(ck, "/douban/rexxar", items)
         return items
 
     def search_by_imdb(self, imdb_id: str) -> Optional[dict[str, Any]]:
@@ -483,18 +555,23 @@ class DoubanClient:
         orig_queries = [q for q, _, _ in queries if q]
 
         tried = set()
-        search_terms = []
+        # 优先检索纯片名（豆瓣 Rexxar 对外文/转写片名附加年份经常返回空），仅当返回过多且无年份命中时才补查“片名 年份”
+        base_terms: list[tuple[str, Optional[int]]] = []
         for q, _, y in queries[:2]:
-            if y:
-                search_terms.append((f"{q} {y}", q, y))
-            search_terms.append((q, q, y))
+            q_s = (q or "").strip()
+            if not q_s or _DOUBAN_SKIP_CODE_RE.match(q_s):
+                continue
+            base_terms.append((q_s, y))
 
-        for term, raw_q, orig_y in search_terms:
+        def _consume_term(term: str, raw_q: str, orig_y: Optional[int]) -> tuple[int, bool, float]:
             k = term.lower().strip()
             if k in tried:
-                continue
+                return 0, False, 0.0
             tried.add(k)
-            for it in self.search_subjects(term)[:6]:
+            raw_list = self.search_subjects(term)[:6]
+            best_local = 0.0
+            year_hit = False
+            for it in raw_list:
                 title = it["title"]
                 m_s = CN_SEASON_RE.search(title)
                 season_no = cn2int(m_s.group(1)) if m_s else 0
@@ -532,8 +609,10 @@ class DoubanClient:
                     d = abs(orig_y - dy)
                     if d == 0:
                         sc += 1.0
+                        year_hit = True
                     elif d == 1:
                         sc += 0.6
+                        year_hit = True
                     elif expect_tv and orig_y > dy:
                         sc += 0.2
                     else:
@@ -543,12 +622,26 @@ class DoubanClient:
                     sc += 0.9
                 elif is_asian and (regs & {"CN", "TW", "HK", "KR", "JP", "TH"}):
                     sc += 0.5
+                if sc > best_local:
+                    best_local = sc
                 key = (norm(clean_title), dy)
                 did = int(it["id"]) if str(it.get("id") or "").isdigit() else None
                 if key not in cands or sc > cands[key][0]:
                     reg_str = "/".join(it["regions"]) if it["regions"] else "?"
                     note = f"豆瓣:{clean_title}({dy or '?'}/{reg_str})"
                     cands[key] = (sc, clean_title, dy, regs, did, season_no, note)
+            return len(raw_list), year_hit, best_local
+
+        for raw_q, orig_y in base_terms:
+            cnt, y_hit, best_sc = _consume_term(raw_q, raw_q, orig_y)
+            if best_sc >= 3.0 and (not orig_y or y_hit):
+                break
+            if orig_y and cnt >= 5 and not y_hit and not self.rate_limited:
+                _, y_hit2, best_sc2 = _consume_term(f"{raw_q} {orig_y}", raw_q, orig_y)
+                if best_sc2 >= 3.0 and y_hit2:
+                    break
+            if self.rate_limited:
+                break
 
         ranked = sorted(cands.values(), key=lambda x: x[0], reverse=True)
         return [(t, y, regs, did, sno, note) for sc, t, y, regs, did, sno, note in ranked if sc >= 1.75][:4]

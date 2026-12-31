@@ -1571,10 +1571,14 @@ class P115ApiClient:
             raise BatchError(f"高速列文件补名存在缺失（{missing}/{len(fast_raw)}）")
         return out, max(need, len(out))
 
-    # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（优先 OpenAPI 单次多级，回退 Cookie/逐级）
+    # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（幂等优先 Cookie fs_makedirs_app，回退逐级 OpenAPI fs_mkdir_open）
 
     def upload_makedirs(self, rel_path: str, *, pid: str = "0") -> str:
-        """通过官方 OpenAPI 单次创建多级相对目录并返回叶子 cid（严格校验 cid != pid 防静默写回父目录）。"""
+        """
+        通过官方 OpenAPI upload/init 单次创建多级相对目录并返回叶子 cid（严格校验 cid != pid）。
+        注意：115 服务端 `/open/upload/init` 对已存在的同名中间目录不会复用，而是自动重命名为 `目录(1)`、`目录(2)`，
+        因此本方法非幂等，仅适用于明确新建且无同名冲突的独立路径，严禁在幂等 `ensure_dir` 中使用。
+        """
         norm_p = normalize_115_path(rel_path)
         pid_s = str(pid or "0").strip() or "0"
         if not norm_p:
@@ -1629,7 +1633,7 @@ class P115ApiClient:
         if not rem_parts:
             return cur_pid
 
-        # 单级目录优先走官方 OpenAPI fs_mkdir_open
+        # 单级目录优先走官方 OpenAPI fs_mkdir_open（严格幂等，已存在时复用原 cid）
         if len(rem_parts) == 1 and self.has_open:
             seg = rem_parts[0]
             cid, _created = self._mkdir_single_open(seg, cur_pid)
@@ -1642,32 +1646,40 @@ class P115ApiClient:
             and getattr(self.cookie_client, "cookies_str", "")
             and getattr(self, "batch_ops", None) is not None
         )
-        # 多级目录（深度 >= 2）优先走官方 OpenAPI 单次多级创建，失败无缝回退 Cookie / 逐级建目录
-        if len(rem_parts) >= 2 and self.has_open:
+        # 多级目录（深度 >= 2）：
+        # 实测 OpenAPI upload/init(path=...) 遇已有中间目录会派生 `目录(1)`/`目录(2)` 而非复用，严禁用于 ensure_dir；
+        # 有 Cookie 通道时优先走严格幂等的 fs_makedirs_app（1 次建多级并复用已有前缀），失败或仅 OpenAPI 模式回退逐级 fs_mkdir_open 并缓存每层前缀。
+        if has_cookie_channel:
             try:
-                cid_open = self.upload_makedirs(rem_rel, pid=cur_pid)
-                self.dir_cache[key] = cid_open
-                return cid_open
+                with self.gate.lock:
+                    cid_int = self.batch_ops.ensure_dir(rem_rel, pid=parse_int_safe(cur_pid, 0))
+                    cid_s = str(cid_int)
+                self.dir_cache[key] = cid_s
+                return cid_s
             except (BudgetExceededError, BatchFatalError, CallAbortedError):
                 raise
             except Exception:
-                if not has_cookie_channel:
-                    # 仅 OpenAPI 模式下的兜底：逐级创建并缓存每层前缀
-                    walk_pid = cur_pid
-                    walk_parts = parts[:start_idx]
-                    for seg in rem_parts:
-                        walk_pid, _ = self._mkdir_single_open(seg, walk_pid)
-                        walk_parts.append(seg)
-                        self.dir_cache[(pid_s, "/".join(walk_parts))] = walk_pid
-                    self.dir_cache[key] = walk_pid
-                    return walk_pid
+                if not self.has_open:
+                    raise
 
-        # Cookie 高倍效 fs_makedirs_app 兜底（batch_ops 内部已绑定 gate 的预算与审计）
-        with self.gate.lock:
-            cid_int = self.batch_ops.ensure_dir(rem_rel, pid=parse_int_safe(cur_pid, 0))
-            cid_s = str(cid_int)
-        self.dir_cache[key] = cid_s
-        return cid_s
+        if self.has_open:
+            walk_pid = cur_pid
+            walk_parts = parts[:start_idx]
+            for seg in rem_parts:
+                walk_pid, _ = self._mkdir_single_open(seg, walk_pid)
+                walk_parts.append(seg)
+                self.dir_cache[(pid_s, "/".join(walk_parts))] = walk_pid
+            self.dir_cache[key] = walk_pid
+            return walk_pid
+
+        if getattr(self, "batch_ops", None) is not None:
+            with self.gate.lock:
+                cid_int = self.batch_ops.ensure_dir(rem_rel, pid=parse_int_safe(cur_pid, 0))
+                cid_s = str(cid_int)
+            self.dir_cache[key] = cid_s
+            return cid_s
+
+        raise BatchError(f"ensure_dir 无可用建目录通道: pid={pid_s} path={norm_p!r}")
 
     def create_dir(self, name: str, pid: str = "0") -> tuple[str, bool]:
         """确保单级目录存在，返回 (cid, created)；只有 115 明确应答本次新建成功时 created 才为 True。"""
@@ -1941,9 +1953,16 @@ class P115ApiClient:
                             continue
                 to_move_all.append(fid)
 
+            has_cookie_fb = bool(
+                getattr(self, "cookie_client", None) is not None
+                and getattr(self.cookie_client, "cookies_str", "")
+                and getattr(self, "batch_ops", None) is not None
+            )
+            mv_waits = (2.0, 3.0, 5.0, 7.0) if has_cookie_fb else (2.0, 3.0, 5.0, 7.0, 10.0, 12.0, 15.0)
             for part in chunked(to_move_all, min(max(1, int(chunk_size)), OPEN_MOVE_CHUNK)):
                 last_mv_exc: Optional[Exception] = None
-                for mv_try in range(4):
+                stuck_990019 = False
+                for mv_try in range(len(mv_waits) + 1):
                     try:
                         self._call_open(
                             "fs_move_open",
@@ -1952,15 +1971,19 @@ class P115ApiClient:
                             idempotent=False,
                         )
                         last_mv_exc = None
+                        stuck_990019 = False
                         break
                     except BudgetExceededError:
                         raise
                     except Exception as exc:
-                        # 115 OpenAPI 移动队列并发互斥码 990019（上一移动尚未执行完成）：短退避重试
-                        if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and mv_try < 3:
+                        # 115 OpenAPI 移动队列并发互斥码 990019（上一移动尚未执行完成）：渐进退避重试，持续卡锁则降级 Cookie 通道
+                        if "990019" in str(exc) or "尚未执行完成" in str(exc):
                             last_mv_exc = exc
-                            time.sleep(1.8 * (mv_try + 1))
-                            continue
+                            if mv_try < len(mv_waits):
+                                time.sleep(mv_waits[mv_try])
+                                continue
+                            stuck_990019 = True
+                            break
                         if moved_fids or skipped_conflicts:
                             raise PartialBatchError(
                                 f"batch_move(open) 第 {chunks + 1} 批失败（前 {len(moved_fids)} 项已移动）: {exc}",
@@ -1974,7 +1997,37 @@ class P115ApiClient:
                                 cause=exc,
                             ) from exc
                         raise
+                if stuck_990019 and has_cookie_fb:
+                    self._log("[p115-open] fs_move_open 持续返回 990019（115 异步队列忙），自动切换 Cookie 通道完成本批移动")
+                    for ck_try in range(3):
+                        try:
+                            self.batch_ops.batch_move(
+                                part,
+                                dst_cid=parse_int_safe(dst_s, 0),
+                                chunk_size=len(part),
+                                dry_run=False,
+                            )
+                            last_mv_exc = None
+                            break
+                        except Exception as ck_exc:
+                            last_mv_exc = ck_exc
+                            if ("990019" in str(ck_exc) or "尚未执行完成" in str(ck_exc)) and ck_try < 2:
+                                time.sleep(5.0 * (ck_try + 1))
+                                continue
+                            break
                 if last_mv_exc is not None:
+                    if moved_fids or skipped_conflicts:
+                        raise PartialBatchError(
+                            f"batch_move(open) 第 {chunks + 1} 批失败（前 {len(moved_fids)} 项已移动）: {last_mv_exc}",
+                            partial_result={
+                                "dst_cid": dst_s,
+                                "requested": len(ids),
+                                "moved_fids": moved_fids,
+                                "skipped_conflicts": skipped_conflicts,
+                                "chunks": chunks,
+                            },
+                            cause=last_mv_exc,
+                        ) from last_mv_exc
                     raise last_mv_exc
                 moved_fids.extend(part)
                 chunks += 1
@@ -2006,12 +2059,19 @@ class P115ApiClient:
             with self.gate.lock:
                 return self.batch_ops.batch_delete(ids, chunk_size=step, dry_run=False, on_chunk_done=on_chunk_done)
 
+        has_cookie_fb = bool(
+            getattr(self, "cookie_client", None) is not None
+            and getattr(self.cookie_client, "cookies_str", "")
+            and getattr(self, "batch_ops", None) is not None
+        )
+        del_waits = (2.0, 3.0, 5.0, 7.0) if has_cookie_fb else (2.0, 3.0, 5.0, 7.0, 10.0, 12.0, 15.0)
         deleted_fids: list[str] = []
         chunks = 0
         with self.gate.lock:
             for part in chunked(ids, step):
                 last_exc: Optional[Exception] = None
-                for del_try in range(4):
+                stuck_990019 = False
+                for del_try in range(len(del_waits) + 1):
                     try:
                         self._call_open(
                             "fs_delete_open",
@@ -2020,15 +2080,19 @@ class P115ApiClient:
                             idempotent=False,
                         )
                         last_exc = None
+                        stuck_990019 = False
                         break
                     except BudgetExceededError:
                         raise
                     except Exception as exc:
-                        # 115 OpenAPI 删除队列并发互斥码 990019（上一删除尚未完成）：短退避重试，避免残留空目录
-                        if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and del_try < 3:
+                        # 115 OpenAPI 删除队列并发互斥码 990019（上一删除尚未完成）：渐进退避重试，持续卡锁则降级 Cookie 通道
+                        if "990019" in str(exc) or "尚未执行完成" in str(exc):
                             last_exc = exc
-                            time.sleep(1.8 * (del_try + 1))
-                            continue
+                            if del_try < len(del_waits):
+                                time.sleep(del_waits[del_try])
+                                continue
+                            stuck_990019 = True
+                            break
                         if deleted_fids:
                             raise PartialBatchError(
                                 f"batch_delete(open) 第 {chunks + 1} 批失败（前 {len(deleted_fids)} 项已删除）: {exc}",
@@ -2041,7 +2105,31 @@ class P115ApiClient:
                                 cause=exc,
                             ) from exc
                         raise
+                if stuck_990019 and has_cookie_fb:
+                    self._log("[p115-open] fs_delete_open 持续返回 990019（115 异步删除队列忙），自动切换 Cookie 通道完成本批删除")
+                    for ck_try in range(3):
+                        try:
+                            self.batch_ops.batch_delete(part, chunk_size=len(part), dry_run=False)
+                            last_exc = None
+                            break
+                        except Exception as ck_exc:
+                            last_exc = ck_exc
+                            if ("990019" in str(ck_exc) or "尚未执行完成" in str(ck_exc)) and ck_try < 2:
+                                time.sleep(5.0 * (ck_try + 1))
+                                continue
+                            break
                 if last_exc is not None:
+                    if deleted_fids:
+                        raise PartialBatchError(
+                            f"batch_delete(open) 第 {chunks + 1} 批失败（前 {len(deleted_fids)} 项已删除）: {last_exc}",
+                            partial_result={
+                                "requested": len(ids),
+                                "deleted": len(deleted_fids),
+                                "deleted_fids": deleted_fids,
+                                "chunks": chunks,
+                            },
+                            cause=last_exc,
+                        ) from last_exc
                     raise last_exc
                 deleted_fids.extend(part)
                 chunks += 1
@@ -2098,16 +2186,17 @@ class P115ApiClient:
     def _call_recycle_open_retry(self, api_name: str, fn_getter, *args) -> None:
         """执行非幂等回收站 OpenAPI 写操作，仅对 115 异步任务未完成（990019）做短退避重试。"""
         last_exc: Optional[Exception] = None
-        for attempt in range(4):
+        rb_waits = (2.0, 3.0, 5.0, 8.0, 10.0)
+        for attempt in range(len(rb_waits) + 1):
             try:
                 self._call_open(api_name, fn_getter, *args, idempotent=False)
                 return
             except (BudgetExceededError, ValueError):
                 raise
             except Exception as exc:
-                if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and attempt < 3:
+                if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and attempt < len(rb_waits):
                     last_exc = exc
-                    time.sleep(1.5 * (attempt + 1))
+                    time.sleep(rb_waits[attempt])
                     continue
                 raise
         if last_exc is not None:
@@ -2789,6 +2878,82 @@ class P115ApiClient:
             round_context_fn=round_context_fn,
             before_send=before_send,
         )
+
+    def upload_small_bytes(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        pid: int | str = 0,
+    ) -> dict[str, Any]:
+        """
+        将内存中的小文件（<= 8 MiB，如 .nfo / poster.jpg）上传至 115 指定目录：
+          - 先尝试 115 4.0 秒传（reuse=True 直接完成）；
+          - 未命中秒传则通过 OSS 单次 put_object_simple + 115 回调一步提交。
+        返回 {ok, mode('rapid'|'upload'), fid, pickcode, name, size, sha1}。
+        """
+        if not data or len(data) > 8 * 1024 * 1024:
+            raise ValueError(f"upload_small_bytes 仅支持 1B~8MiB 小文件，当前大小: {len(data)}")
+        sha1 = hashlib.sha1(data).hexdigest().upper()
+        preid = hashlib.sha1(data[: 128 * 1024]).hexdigest().upper()
+
+        def _range(spec: str) -> bytes:
+            start, end = map(int, str(spec).split("-", 1))
+            return data[start : end + 1]
+
+        init = self.upload_init_full(
+            filename=filename,
+            sha1=sha1,
+            filesize=len(data),
+            pid=pid,
+            preid=preid,
+            read_range_fn=_range,
+        )
+        if init.get("reuse"):
+            return {
+                "ok": True,
+                "mode": "rapid",
+                "fid": str(init.get("file_id") or init.get("cid") or ""),
+                "pickcode": str(init.get("pickcode") or ""),
+                "name": filename,
+                "size": len(data),
+                "sha1": sha1,
+            }
+        if int(init.get("status") or 0) != 1:
+            raise BatchError(
+                f"115 小文件上传初始化失败 (status={init.get('status')}): {init.get('statusmsg') or ''}"
+            )
+        bucket = str(init.get("bucket") or "")
+        obj_key = str(init.get("object") or "")
+        callback = dict(init.get("callback") or {})
+        if not bucket or not obj_key:
+            raise BatchError("115 小文件上传初始化缺少 bucket/object")
+        from .oss import OssMultipartClient
+
+        oss = OssMultipartClient(lambda force: self.get_upload_token(force_refresh=force))
+        try:
+            done = oss.put_object_simple(
+                bucket,
+                obj_key,
+                data,
+                callback=str(callback.get("callback") or ""),
+                callback_var=str(callback.get("callback_var") or ""),
+            )
+        finally:
+            oss.close()
+        fid = str(done.get("file_id") or "")
+        pc = str(done.get("pickcode") or "")
+        if not (fid or pc):
+            raise BatchError("115 小文件 OSS 上传回调未返回 file_id/pickcode")
+        return {
+            "ok": True,
+            "mode": "upload",
+            "fid": fid,
+            "pickcode": pc,
+            "name": filename,
+            "size": len(data),
+            "sha1": sha1,
+        }
 
     def get_upload_token(self, *, force_refresh: bool = False) -> OssToken:
         """

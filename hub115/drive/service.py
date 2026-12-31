@@ -539,7 +539,13 @@ class DriveService(RecycleMixin):
 
     # ---------- 磁盘树装载（内存 -> 轻量索引 find_disk_root -> 单飞读盘），用快照自带 root_path 解析策略
 
-    def _load_disk_tree(self, root_cid: str, idx_rec: Optional[Mapping[str, Any]] = None) -> Optional[P115SubtreeSnapshot]:
+    def _load_disk_tree(
+        self,
+        root_cid: str,
+        idx_rec: Optional[Mapping[str, Any]] = None,
+        *,
+        keep_alongside_parent: bool = False,
+    ) -> Optional[P115SubtreeSnapshot]:
         r = str(root_cid or "").strip()
         if not r or r == "0":
             return None
@@ -556,7 +562,7 @@ class DriveService(RecycleMixin):
         if not owner:
             ev.wait(timeout=60.0)
             return self.subtree_cache.get_tree_by_root(r) or (
-                self.subtree_cache.find_tree(r)
+                None if keep_alongside_parent else self.subtree_cache.find_tree(r)
             )
         try:
             rpath = [dict(n) for n in ((idx_rec or {}).get("root_path") or [])]
@@ -571,7 +577,9 @@ class DriveService(RecycleMixin):
             )
             if snap_disk.root_cid != r:
                 return None
-            eff = self.subtree_cache.put_loaded_snapshot(r, snap_disk)
+            eff = self.subtree_cache.put_loaded_snapshot(
+                r, snap_disk, allow_under_parent=keep_alongside_parent
+            )
             if eff.root_path:
                 self.registry.remember_dir_path(eff.root_cid, eff.root_path)
             if eff is snap_disk:
@@ -619,19 +627,32 @@ class DriveService(RecycleMixin):
         return tree
 
     def _ensure_trees_loaded_for(self, cids: Iterable[str]) -> None:
-        """写操作修补前：把包含这些目录的持久树从磁盘装载进内存（之后原地修补再防抖写回，绝不删祖先快照）。"""
+        """
+        写操作修补前：把所有包含这些目录的磁盘持久树全部装载进内存（即使内存中已存在覆盖它们的临时父树也不跳过），
+        之后由 replay_ops / patch_* / mark_dirty 同步原地修补并各自防抖写回磁盘，绝不留下陈旧的嵌套磁盘快照。
+        """
         seen: set[str] = set()
+        checked_roots: set[str] = set()
         for raw in cids:
             c = str(raw or "").strip()
             if not c or c == "0" or c in seen:
                 continue
             seen.add(c)
-            if self.subtree_cache.find_tree(c) is not None:
-                continue
             try:
-                self._find_tree_or_disk(c)
+                recs = self.policies.find_disk_roots(self._provider, c)
             except Exception:
-                pass
+                recs = []
+            for rec in recs:
+                r = str(rec.get("root_cid") or "").strip()
+                if not r or r in checked_roots:
+                    continue
+                checked_roots.add(r)
+                if self.subtree_cache.get_tree_by_root(r) is not None:
+                    continue
+                try:
+                    self._load_disk_tree(r, rec, keep_alongside_parent=True)
+                except Exception:
+                    pass
 
     # ---------- 防抖落盘
 
@@ -687,7 +708,7 @@ class DriveService(RecycleMixin):
             now_wall = time.time()
             orig_saved_at = now_wall - max(0.0, time.monotonic() - float(tree.built_at))
             self.policies.save_disk_snapshot(self._provider, tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at)
-            if hasattr(self.policies, "cleanup_covered_snapshots"):
+            if pol["is_permanent"] and hasattr(self.policies, "cleanup_covered_snapshots"):
                 self.policies.cleanup_covered_snapshots(self._provider, tree.root_cid, set(tree.folder_ids))
             return True
         except Exception as exc:
@@ -759,6 +780,7 @@ class DriveService(RecycleMixin):
         reconcile: bool = True,
         job_key: str = "",
         final: bool = True,
+        urgent: bool = False,
     ) -> dict[str, Any]:
         """
         统一的「云端已变更」通知入口（替代旧 invalidate_target_dir(s) 与全部隐式 _invalidate_cids_deep）：
@@ -786,7 +808,7 @@ class DriveService(RecycleMixin):
             self._notify_cloud_changed_impl(
                 clean, out, src=src, ops_log=ops_log, path_nodes_list=path_nodes_list, delay=delay,
                 extra_delays=extra_delays, regraft_names=regraft_names, reconcile=reconcile,
-                job_key=job_key, final=final,
+                job_key=job_key, final=final, urgent=urgent,
             )
         except Exception as exc:
             # 通知常在写操作异常分支中调用：自身绝不抛出掩盖原始异常；至少保证便宜缓存已失效
@@ -811,6 +833,7 @@ class DriveService(RecycleMixin):
         reconcile: bool,
         job_key: str,
         final: bool,
+        urgent: bool = False,
     ) -> None:
         self._invalidate_cheap(clean, path_nodes_list)
         self.emby_index.invalidate()
@@ -821,13 +844,18 @@ class DriveService(RecycleMixin):
         touched_trees: dict[str, P115SubtreeSnapshot] = {}
         replay_ok = False
         replay_keep: dict[str, set[str]] = {}
+        unresolved_names: dict[str, set[str]] = {}
         if ops_log:
-            ops, unresolved = self._parse_ops_log(ops_log)
+            ops, unresolved, unresolved_names = self._parse_ops_log(ops_log)
             if ops or unresolved:
-                # 回放前确保回放目标与 unresolved 所在的持久树已装载
-                self._ensure_trees_loaded_for(
-                    {str(o.get("pid") or "") for o in ops if o.get("pid")} | set(unresolved)
-                )
+                # 回放前确保源目录（old_pid）、目标目录（pid）、被删目录（fid）与 unresolved 所在的全部持久树均已装载
+                load_cids = set(unresolved)
+                for o in ops:
+                    for k in ("pid", "old_pid", "fid"):
+                        v = str(o.get(k) or "").strip()
+                        if v and v != "0":
+                            load_cids.add(v)
+                self._ensure_trees_loaded_for(load_cids)
             if ops:
                 pre_dirty = {t.root_cid: set(t.dirty_cids) for t in self.subtree_cache.all_trees()}
                 explicit_dirty: dict[str, set[str]] = {}
@@ -846,14 +874,22 @@ class DriveService(RecycleMixin):
                     ks.update(explicit_dirty.get(t.root_cid, set()))
                 out["replayed_ops"] = len(ops)
             if unresolved:
-                for t in self.subtree_cache.mark_dirty(unresolved):
-                    touched_trees[t.root_cid] = t
-                    ks = replay_keep.setdefault(t.root_cid, set())
-                    ks.update(unresolved & t.folder_ids)
+                # 无论 unresolved 目录之前是否已被中途标脏（例如 tidy-apply-running），
+                # 都必须把所有包含它的内存树纳入 touched_trees 并将对应目录写入 replay_keep，
+                # 防止 mark_dirty() 返回“新增数为 0”导致后续 clear_dirty 误清脏标记。
+                self.subtree_cache.mark_dirty(unresolved)
+                for t in self.subtree_cache.all_trees():
+                    hit_dirs: set[str] = set()
                     for uc in unresolved:
-                        it = t.items_by_id.get(uc)
-                        if it and it.get("parent_id") in t.folder_ids:
-                            ks.add(str(it["parent_id"]))
+                        if uc in t.folder_ids:
+                            hit_dirs.add(uc)
+                        else:
+                            it = t.items_by_id.get(uc)
+                            if it and it.get("parent_id") in t.folder_ids:
+                                hit_dirs.add(str(it["parent_id"]))
+                    if hit_dirs:
+                        touched_trees[t.root_cid] = t
+                        replay_keep.setdefault(t.root_cid, set()).update(hit_dirs)
 
         # 作业结束且回放成功：清理该作业运行中登记的中途脏标记（保留回放显式标脏与 unresolved 目录！）
         if job_key and final:
@@ -881,7 +917,9 @@ class DriveService(RecycleMixin):
 
         names_map: dict[str, set[str]] = {}
         for k, v in (regraft_names or {}).items():
-            names_map[str(k)] = {str(x).casefold() for x in v if str(x or "").strip()}
+            names_map.setdefault(str(k), set()).update(str(x).casefold() for x in v if str(x or "").strip())
+        for k, v in unresolved_names.items():
+            names_map.setdefault(str(k), set()).update(str(x).casefold() for x in v if str(x or "").strip())
 
         out["trees"] = len(touched_trees)
         if touched_trees:
@@ -894,11 +932,15 @@ class DriveService(RecycleMixin):
                 )
             self._schedule_persist(touched_trees.values())
             for r, t in touched_trees.items():
-                if not (t.dirty_cids or t.needs_full_rebuild or names_map):
+                t_names = {k: v for k, v in names_map.items() if k in t.folder_ids}
+                if not (t.dirty_cids or t.needs_full_rebuild or t_names):
                     continue
                 if not reconcile and not t.needs_full_rebuild:
                     continue
-                self._enqueue_reconcile(r, delay=delay, source=src, regraft_names=names_map)
+                # 作业进行中（final=False）且外部写入占用时仅保留脏标记与落盘，不提前入队触发 10s 忙顺延
+                if not final and self._is_external_busy():
+                    continue
+                self._enqueue_reconcile(r, delay=delay, source=src, regraft_names=t_names, urgent=bool(urgent))
                 out["scheduled"] += 1
                 for ed in extra_delays:
                     self._enqueue_reconcile_later(r, float(ed), source=f"{src}+{int(ed)}s", regraft_names=names_map)
@@ -937,8 +979,30 @@ class DriveService(RecycleMixin):
 
     # ---------- ops 日志解析（整理 / 合并执行器 ops_115_*.jsonl）
 
-    def _parse_ops_log(self, ops_log: Any) -> tuple[list[dict[str, Any]], set[str]]:
-        """解析为规范化 op 列表 + 无法解析父目录的目录集合（这些目录随后标脏走对账）。"""
+    def _find_child_dir_in_loaded_trees(self, parent_cid: str, child_name: str) -> str:
+        """0 API 从已加载的内存子树中按名称查找 parent_cid 下的直接子目录 CID（精确匹配优先，忽略大小写兜底）。"""
+        p = str(parent_cid or "").strip()
+        nm = str(child_name or "").strip()
+        if not p or not nm:
+            return ""
+        nm_cf = nm.casefold()
+        ci_hit = ""
+        for t in self.subtree_cache.all_trees():
+            if p not in t.folder_ids:
+                continue
+            for cid in t.children_by_parent.get(p, ()):
+                it = t.items_by_id.get(cid)
+                if not it or not it.get("is_dir"):
+                    continue
+                inm = str(it.get("name") or "")
+                if inm == nm:
+                    return str(cid)
+                if not ci_hit and inm.casefold() == nm_cf:
+                    ci_hit = str(cid)
+        return ci_hit
+
+    def _parse_ops_log(self, ops_log: Any) -> tuple[list[dict[str, Any]], set[str], dict[str, set[str]]]:
+        """解析为规范化 op 列表 + 无法解析父目录的祖先目录集合 + 对应待下钻嫁接的子目录名映射。"""
         records: list[dict[str, Any]] = []
         if isinstance(ops_log, (str, Path)):
             paths: list[Any] = [ops_log]
@@ -965,7 +1029,7 @@ class DriveService(RecycleMixin):
             except OSError as exc:
                 self._log(f"[hub115-cache] 读取 ops 日志失败 ({p}): {exc}")
         if not records:
-            return [], set()
+            return [], set(), {}
 
         out_cid = ""
         rel_map: dict[str, str] = {}
@@ -981,23 +1045,56 @@ class DriveService(RecycleMixin):
                 nrd = str(rec.get("new_rel_dir") or "").strip("/")
                 if nrd:
                     rel_map.setdefault(nrd, str(rec["new_pid"]))
+
+        # 先确保 out_cid 所在持久树已装载，以便 0-API 反查已存在的中间目录（如 `_review/电影`）
+        if out_cid and out_cid != "0":
+            self._ensure_trees_loaded_for([out_cid])
+
         ops: list[dict[str, Any]] = []
         unresolved: set[str] = set()
+        unresolved_names: dict[str, set[str]] = {}
+        resolved_mkdir_cids: set[str] = set()
+
+        def _resolve_prefix(rel_prefix: str) -> str:
+            """从 out_cid 沿 rel_prefix 逐级解析父目录 CID；遇缺失中间层时标脏最深已存在祖先并登记待嫁接子目录名。"""
+            if not rel_prefix:
+                return out_cid
+            hit = rel_map.get(rel_prefix, "")
+            if hit:
+                return hit
+            if not out_cid:
+                return ""
+            cur = out_cid
+            cur_rel = ""
+            for seg in [x for x in rel_prefix.split("/") if x]:
+                nxt_rel = f"{cur_rel}/{seg}" if cur_rel else seg
+                nxt = rel_map.get(nxt_rel) or self._find_child_dir_in_loaded_trees(cur, seg)
+                if nxt:
+                    rel_map[nxt_rel] = nxt
+                    cur = nxt
+                    cur_rel = nxt_rel
+                else:
+                    unresolved.add(cur)
+                    unresolved_names.setdefault(cur, set()).add(seg.casefold())
+                    return ""
+            return cur
+
         for rec in records:
             ph = rec.get("phase")
             if ph == "mkdir":
                 cid = str(rec.get("cid") or "").strip()
-                if not cid or rec.get("preexisting"):
+                if not cid:
                     continue
                 parent = str(rec.get("parent_cid") or "").strip()
                 rp = str(rec.get("rel_path") or "").strip("/")
                 name = str(rec.get("name") or "").strip() or (rp.rsplit("/", 1)[-1] if rp else "")
                 if not parent and rp:
                     parent_rel = rp.rsplit("/", 1)[0] if "/" in rp else ""
-                    parent = rel_map.get(parent_rel, "") if parent_rel else out_cid
+                    parent = _resolve_prefix(parent_rel)
                 if parent and name:
                     ops.append({"op": "mkdir", "fid": cid, "pid": parent, "name": name})
-                elif out_cid:
+                    resolved_mkdir_cids.add(cid)
+                elif out_cid and not unresolved:
                     unresolved.add(out_cid)
             elif ph in ("rename_pre", "rename_post", "compensate"):
                 fid = str(rec.get("fid") or "").strip()
@@ -1007,24 +1104,37 @@ class DriveService(RecycleMixin):
                 new_pid = str(rec.get("new_pid") or "").strip()
                 nm = str(rec.get("new_name") or "").strip()
                 if new_pid and old_pid and new_pid != old_pid:
-                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "name": nm})
+                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "old_pid": old_pid, "name": nm})
                 elif nm:
-                    ops.append({"op": "rename", "fid": fid, "name": nm})
+                    ops.append({"op": "rename", "fid": fid, "old_pid": old_pid, "name": nm})
             elif ph == "move":
                 fid = str(rec.get("fid") or "").strip()
                 new_pid = str(rec.get("new_pid") or "").strip()
+                old_pid = str(rec.get("old_pid") or "").strip()
                 if fid and new_pid:
-                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "name": str(rec.get("new_name") or "").strip()})
+                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "old_pid": old_pid, "name": str(rec.get("new_name") or "").strip()})
+                    # 兜底：若目标目录既非本批已解析的 mkdir 也不在内存树中，沿 new_rel_dir 定位最深已存在祖先标脏嫁接
+                    nrd = str(rec.get("new_rel_dir") or "").strip("/")
+                    if nrd and out_cid and new_pid not in resolved_mkdir_cids:
+                        if not any(new_pid in t.folder_ids for t in self.subtree_cache.all_trees()):
+                            _resolve_prefix(nrd)
             elif ph == "delete":
                 fid = str(rec.get("fid") or "").strip()
+                old_pid = str(rec.get("old_pid") or "").strip()
                 if fid:
-                    ops.append({"op": "delete", "fid": fid})
+                    ops.append({"op": "delete", "fid": fid, "old_pid": old_pid})
             elif ph == "rmdir":
                 cid = str(rec.get("cid") or "").strip()
+                parent_cid = str(rec.get("parent_cid") or "").strip()
                 if cid:
                     # rmdir 为「先记意图后删除」：回放删除的同时把父目录标脏，由对账 1 次 API 复核
-                    ops.append({"op": "delete", "fid": cid, "verify": True})
-        return ops, unresolved
+                    ops.append({"op": "delete", "fid": cid, "old_pid": parent_cid, "verify": True})
+            elif ph in ("write_nfo", "write_poster"):
+                cid = str(rec.get("cid") or "").strip()
+                if cid:
+                    # 新上传的 NFO / 海报所在叶子目录标脏，后台 1 次轻量列目录同步至子树缓存
+                    unresolved.add(cid)
+        return ops, unresolved, unresolved_names
 
     # ---------- 单线程限速后台对账器
 
@@ -1045,6 +1155,7 @@ class DriveService(RecycleMixin):
         regraft_names: Optional[Mapping[str, set[str]]] = None,
         graft_fallback_full: bool = True,
         source: str = "",
+        urgent: bool = False,
     ) -> None:
         r = str(root_cid or "").strip()
         if not r or r == "0" or self._closing.is_set():
@@ -1054,9 +1165,10 @@ class DriveService(RecycleMixin):
             if self._closing.is_set():
                 return
             t = self._recon_tasks.get(r)
+            target_due = now + max(0.0, float(delay))
             if t is None:
                 t = {
-                    "due": now + max(0.0, float(delay)),
+                    "due": target_due,
                     "first": now,
                     "full": False,
                     "grafts": set(),
@@ -1066,9 +1178,12 @@ class DriveService(RecycleMixin):
                     "attempts": 0,
                 }
                 self._recon_tasks[r] = t
+            elif urgent:
+                # 作业结束等收尾对账：允许缩短此前因外部忙碌被顺延的 due，避免额外空等 10s
+                t["due"] = min(t["due"], target_due)
             else:
                 # 防抖：同一棵树的连续通知合并，但最长不超过首次入队后 30 秒
-                t["due"] = min(max(t["due"], now + max(0.0, float(delay))), t["first"] + 30.0)
+                t["due"] = min(max(t["due"], target_due), t["first"] + 30.0)
             t["full"] = bool(t["full"] or full)
             t["grafts"].update(str(g) for g in grafts if str(g or "").strip())
             for k, v in (regraft_names or {}).items():
@@ -1079,6 +1194,24 @@ class DriveService(RecycleMixin):
                 t["sources"].add(source)
             self._ensure_recon_thread()
             self._recon_cv.notify_all()
+
+    def wake_reconcile(self, *, delay: float = 0.5) -> None:
+        """外部写入作业彻底退出后立即唤醒对账队列，缩短因忙碌被顺延的等待时间。"""
+        if self._closing.is_set() or self._cooldown_seconds() > 0 or self._is_external_busy():
+            return
+        now = time.monotonic()
+        target_due = now + max(0.0, float(delay))
+        with self._recon_cv:
+            if not self._recon_tasks:
+                return
+            changed = False
+            for t in self._recon_tasks.values():
+                if int(t.get("attempts") or 0) == 0 and t["due"] > target_due:
+                    t["due"] = target_due
+                    changed = True
+            if changed:
+                self._ensure_recon_thread()
+                self._recon_cv.notify_all()
 
     def _enqueue_reconcile_later(self, root_cid: str, after: float, **kw: Any) -> None:
         try:
@@ -1441,33 +1574,47 @@ class DriveService(RecycleMixin):
     def _force_refresh_in_tree(self, tree: P115SubtreeSnapshot, cid_s: str) -> bool:
         """
         用户对树内目录显式强制刷新：
-          - 立即单层实时对账当前目录（1 次 API，马上看到最新直接子项）；
+          - 先装载全部包含 cid_s 的磁盘持久树，单次 115 API 拉取后同步对账全部嵌套树（防止只刷新临时父树而漏刷永久子快照）；
           - 非树根：后台只重扫该 cid 子树（平铺限定 cid）并嫁接回父树，绝不删父树盘、不淘汰父树；
           - 树根：继续用旧树服务，后台全量重建完成后原子替换落盘（绝不先删盘）。
         返回是否已启动后台全量重建。
         """
         self._invalidate_cheap([cid_s])
+        self._ensure_trees_loaded_for([cid_s])
+        targets: list[P115SubtreeSnapshot] = [
+            t for t in self.subtree_cache.find_trees_containing(cid_s) if cid_s in t.folder_ids
+        ]
+        if not any(t.root_cid == tree.root_cid for t in targets):
+            targets.insert(0, tree)
         api, _ = self._ensure_client("read")
         live = self._live_children(api, cid_s, lane=self._read_lane)
-        res = self.subtree_cache.reconcile(tree.root_cid, {cid_s: live}) or {}
-        if res.get("gone_root"):
-            self.subtree_cache.invalidate_cids([tree.root_cid], reason="root-gone-in-cloud")
-            self.policies.delete_disk_snapshot(self._provider, tree.root_cid, reason="root-gone-in-cloud")
+        rebuilding = False
+        root_gone = False
+        for t in targets:
+            res = self.subtree_cache.reconcile(t.root_cid, {cid_s: live}) or {}
+            if res.get("gone_root"):
+                self.subtree_cache.invalidate_cids([t.root_cid], reason="root-gone-in-cloud")
+                self.policies.delete_disk_snapshot(self._provider, t.root_cid, reason="root-gone-in-cloud")
+                if t.root_cid == tree.root_cid or cid_s == t.root_cid:
+                    root_gone = True
+                continue
+            if res.get("changed") or live is None:
+                self._schedule_persist([t])
+            if live is None:
+                continue
+            if cid_s == t.root_cid:
+                rebuilding = self._start_tree_rebuild(t, reason="user-force-refresh-root") or rebuilding
+            else:
+                self._enqueue_reconcile(
+                    t.root_cid,
+                    delay=0.5,
+                    grafts=[cid_s, *(res.get("new_dirs") or [])],
+                    graft_fallback_full=False,
+                    source="user-force-refresh-subdir",
+                )
+        if root_gone or live is None:
             raise DriveNotFoundError()
-        if res.get("changed") or live is None:
-            self._schedule_persist([tree])
-        if live is None:
-            raise DriveNotFoundError()
-        if cid_s == tree.root_cid:
-            return self._start_tree_rebuild(tree, reason="user-force-refresh-root")
-        self._enqueue_reconcile(
-            tree.root_cid,
-            delay=0.5,
-            grafts=[cid_s, *(res.get("new_dirs") or [])],
-            graft_fallback_full=False,
-            source="user-force-refresh-subdir",
-        )
-        return False
+        return rebuilding
 
     def get_ancestors_pairs(self, cid: str, *, live: bool = False) -> list[tuple[str, str]]:
         """只读获取 115 目录的完整祖先链 [(cid, name), ...]（优先命中内存路径缓存，否则走只读通道拉取；live 强制回源）。"""
@@ -1967,7 +2114,8 @@ class DriveService(RecycleMixin):
                 rebuilding = force_rebuilding or self.subtree_cache.is_warming(t_root)
                 with hit_tree._op_lock:
                     dir_dirty = cid_s in hit_tree.dirty_cids or hit_tree.needs_full_rebuild
-                if dir_dirty and not local_only and not self.is_reconcile_pending(t_root) and not rebuilding:
+                    any_dirty = dir_dirty or bool(hit_tree.dirty_cids)
+                if any_dirty and not local_only and not self.is_reconcile_pending(t_root) and not rebuilding and not self._is_external_busy():
                     self._enqueue_reconcile(t_root, delay=1.0, source="read-dirty")
                 return {
                     "cid": cid_s,

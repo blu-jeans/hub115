@@ -346,6 +346,7 @@ class WebApp:
             REPO_ROOT,
             logger=self.log.info,
             on_cloud_changed=self._on_tidy_cloud_changed,
+            on_cloud_idle=lambda: self.drive.wake_reconcile(delay=0.8),
             on_config_reloaded=self.reload_cfg,
             on_fs_ops=self.drive_applier.kick,
         )
@@ -1748,8 +1749,10 @@ class WebApp:
             list(cids or []),
             source=f"tidy-{kind or 'job'}{'' if final else '-running'}",
             ops_log=list(ops_log or []) or None,
+            delay=0.8 if final else 10.0,
             job_key=job_key,
             final=final,
+            urgent=bool(final),
         )
 
     def _invalidate_summary(self) -> None:
@@ -4609,6 +4612,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._err(404, "unknown tidy api")
             elif path == "/api/tidy/metadb/candidates":
                 self._json(200, tidy_ep.handle_metadb_candidates(app))
+            elif path == "/api/tidy/metadb/check-update":
+                f_upd = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                l_upd = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(200, tidy_ep.handle_metadb_check_update(app, force=f_upd, local_only=l_upd))
             elif path == "/api/tidy/overrides":
                 self._json(200, tidy_ep.handle_overrides_get(app))
             elif path == "/api/media/report":
@@ -5534,6 +5541,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, tidy_ep.handle_metadb_create(app))
             elif path == "/api/tidy/metadb/import":
                 self._json(202, tidy_ep.handle_metadb_import(app, body))
+            elif path == "/api/tidy/metadb/update-official":
+                self._json(202, tidy_ep.handle_metadb_update_official(app, body))
             elif path == "/api/tidy/metadb/adopt":
                 self._json(202, tidy_ep.handle_metadb_adopt(app, body))
             elif path == "/api/tidy/metadb/switch":

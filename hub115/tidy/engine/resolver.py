@@ -14,11 +14,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+from .mediainfo_hint import (
+    audio_langs_suppress_asian_vod,
+    format_media_hint_tag,
+    score_media_info_match,
+)
 from .meta_store import MetaStore
 from .online_api import DoubanClient, TMDBClient
 from .overrides import UserOverrides
 from .parser import (
     CJK_RE,
+    build_queries,
     is_latin_title,
     is_valid_zh_title,
     norm,
@@ -67,7 +73,7 @@ MOVIE_FIX_MIN_SIM = 0.85
 @dataclass
 class ResolvedMedia:
     media_type: str                 # 'movie' or 'tv'
-    tmdb_id: int
+    tmdb_id: Optional[int]
     title_best: str
     year: Optional[int]
     folder_name: str
@@ -84,9 +90,19 @@ class ResolvedMedia:
     risks: list[str] = field(default_factory=list)
     fatal_risks: list[str] = field(default_factory=list)
     score: float = 0.0
-    source_layer: str = "L1"        # L0_sha1 / L0_name_size / L0_override / L1_offline / L2_bridge / L3_online
+    source_layer: str = "L1"        # L0_sha1 / L0_name_size / L0_override / L1_offline / L1_douban / L2_bridge / L3_online / L3_douban
     raw_tmdb: Optional[dict] = None
     pending_writeback: Optional[dict[str, Any]] = None
+    nfo_meta: Optional[dict[str, Any]] = None
+
+    @property
+    def work_key(self) -> tuple[str, int]:
+        """跨 TMDB 与纯豆瓣兜底条目的唯一作品归并键（用于电影洗版、多段堆叠与去重统计）。"""
+        if self.tmdb_id:
+            return ("tmdb", int(self.tmdb_id))
+        if self.douban_id:
+            return ("douban", int(self.douban_id))
+        return ("title", hash((self.media_type, self.title_best, self.year)))
 
     @property
     def is_chinese_origin(self) -> bool:
@@ -351,10 +367,41 @@ def extract_tmdb_titles_by_tier(d: dict, is_tv: bool) -> tuple[Optional[str], Op
     return t_zh, t_en, t_orig
 
 
-def build_folder_name(title_best: str, year: Optional[int], tmdb_id: int, is_tv: bool) -> str:
-    clean_t = strip_season_title(title_best) if is_tv else title_best
-    clean_t = (clean_t or title_best or f"TMDB-{tmdb_id}").strip()
-    raw = f"{clean_t} ({year}) {{tmdb-{tmdb_id}}}" if year else f"{clean_t} {{tmdb-{tmdb_id}}}"
+_RE_FOLDER_TAG_STRIP = re.compile(
+    r"(?i)\s*(?:\{\s*(?:tmdb|imdb|tvdb|douban)(?:id)?\s*[-=:]\s*[a-z0-9]+\s*\}|\[\s*(?:iso|bdmv)\s*\])"
+)
+_RE_TRAILING_YEAR_PAREN = re.compile(r"\s*[\(（]\s*(\d{4})\s*[\)）]\s*$")
+
+
+def build_folder_name(
+    title_best: str,
+    year: Optional[int],
+    tmdb_id: Optional[int],
+    is_tv: bool,
+    *,
+    douban_id: Optional[int] = None,
+) -> str:
+    s = str(title_best or "").strip()
+    stripped = _RE_FOLDER_TAG_STRIP.sub("", s).strip()
+    had_tags = stripped != s
+    if had_tags:
+        s = stripped
+    m_yr = _RE_TRAILING_YEAR_PAREN.search(s)
+    if m_yr:
+        if had_tags or (year is not None and int(m_yr.group(1)) == int(year)):
+            cand = s[: m_yr.start()].strip()
+            if cand:
+                s = cand
+    clean_t = strip_season_title(s) if is_tv else s
+    if tmdb_id:
+        clean_t = (clean_t or s or f"TMDB-{tmdb_id}").strip()
+        raw = f"{clean_t} ({year}) {{tmdb-{tmdb_id}}}" if year else f"{clean_t} {{tmdb-{tmdb_id}}}"
+    elif douban_id:
+        clean_t = (clean_t or s or f"Douban-{douban_id}").strip()
+        raw = f"{clean_t} ({year}) {{douban-{int(douban_id)}}}" if year else f"{clean_t} {{douban-{int(douban_id)}}}"
+    else:
+        clean_t = (clean_t or s or "Unknown").strip()
+        raw = f"{clean_t} ({year})" if year else clean_t
     return safe_name(raw)
 
 
@@ -453,6 +500,7 @@ class MediaResolver:
         plat_hint: Optional[dict] = None,
         local_season_counts: Optional[dict[int, int]] = None,
         details: Optional[dict] = None,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> tuple[float, float]:
         titles = [item.get("name"), item.get("original_name")] + list(extra_titles)
         sim = title_sim(query, [t for t in titles if t], is_tv=True)
@@ -519,11 +567,14 @@ class MediaResolver:
 
             if local_season_counts and 16 not in gids:
                 for snum, lcnt in local_season_counts.items():
-                    if snum == 0 or lcnt < 4:
+                    if snum == 0 or lcnt < 3:
                         continue
                     ecnt = self._tmdb_season_ep_count(details, snum)
                     if ecnt and ecnt >= 2:
-                        if abs(lcnt - ecnt) <= 2:
+                        if lcnt == 3:
+                            if lcnt == ecnt:
+                                bonus += 0.06
+                        elif abs(lcnt - ecnt) <= 2:
                             bonus += 0.10
                         elif lcnt > ecnt * 2.0 and (lcnt - ecnt) >= 8:
                             bonus -= 0.22
@@ -532,6 +583,15 @@ class MediaResolver:
                         elif ecnt > lcnt * 1.4 and (ecnt - lcnt) >= 10:
                             bonus -= 0.12
                     break
+
+        if media_info and sim >= 0.78:
+            bonus += score_media_info_match(
+                media_info,
+                is_tv=True,
+                orig_lang=ol,
+                release_date=str((details or item).get("first_air_date") or ""),
+                release_year=ry,
+            )
 
         return sim, sim * 0.75 + ys * 0.25 + pop + vote_bonus + bonus
 
@@ -543,6 +603,7 @@ class MediaResolver:
         extra_titles: list[str] = (),
         plat_hint: Optional[dict] = None,
         details: Optional[dict] = None,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> tuple[float, float]:
         titles = [item.get("title"), item.get("original_title")] + list(extra_titles)
         sim = title_sim(query, [t for t in titles if t], is_tv=False)
@@ -569,6 +630,14 @@ class MediaResolver:
         vote_bonus = min(math.log10(votes + 1) / 4.0, 1.0) * 0.05
 
         bonus = 0.0
+        # 既无上映年又近乎 0 票的空壳条目降权，防僵尸条目抢占正片
+        if ry is None and votes < 5:
+            bonus -= 0.14
+        # 极冷门短片（runtime < 40 分钟且投票极少）降权，防止 10~27 分钟冷门短片抢占或误报同名正片歧义
+        if details:
+            rt = int(details.get("runtime") or 0)
+            if 0 < rt < 40 and votes < 20:
+                bonus -= (0.06 if votes <= 2 else 0.03)
         if plat_hint and sim >= 0.78:
             ol = (item.get("original_language") or "").lower()
             oc = _normalize_countries((details or item).get("production_countries") or (details or item).get("origin_country"))
@@ -576,24 +645,36 @@ class MediaResolver:
             is_sea_asian = (ol in ("tl", "id", "vi", "ms")) or bool(oc & {"PH", "ID", "VN", "MY", "SG"})
             s_langs = plat_hint.get("strict_langs") or set()
             s_countries = plat_hint.get("strict_countries") or set()
+            suppress_asian_pen = audio_langs_suppress_asian_vod(media_info)
             if plat_hint.get("explicit_region") and (s_langs or s_countries):
                 explicit_ok = (bool(s_langs) and ol in s_langs) or (bool(s_countries) and bool(oc & s_countries))
                 if explicit_ok:
                     bonus += 0.18
                 elif ol or oc:
                     bonus -= 0.26
-            elif plat_hint["langs"] and ol in plat_hint["langs"]:
+            elif plat_hint["langs"] and ol in plat_hint["langs"] and not (suppress_asian_pen and plat_hint.get("is_asian_vod")):
                 bonus += 0.14
-            elif plat_hint["countries"] and (oc & plat_hint["countries"]):
+            elif plat_hint["countries"] and (oc & plat_hint["countries"]) and not (suppress_asian_pen and plat_hint.get("is_asian_vod")):
                 bonus += 0.12
-            elif plat_hint["is_asian_vod"] and is_east_asian:
+            elif plat_hint["is_asian_vod"] and is_east_asian and not suppress_asian_pen:
                 bonus += 0.12
-            elif plat_hint["is_asian_vod"] and is_sea_asian:
+            elif plat_hint["is_asian_vod"] and is_sea_asian and not suppress_asian_pen:
                 bonus += 0.04
-            elif plat_hint["is_strict_zh"] and not (is_east_asian or is_sea_asian):
+            elif plat_hint["is_strict_zh"] and not (is_east_asian or is_sea_asian) and not suppress_asian_pen:
                 bonus -= 0.14
-            elif plat_hint["is_asian_vod"] and not (is_east_asian or is_sea_asian):
+            elif plat_hint["is_asian_vod"] and not (is_east_asian or is_sea_asian) and not suppress_asian_pen:
                 bonus -= (0.12 if votes < 30 else 0.05)
+
+        if media_info and sim >= 0.78:
+            d_obj = details or item
+            bonus += score_media_info_match(
+                media_info,
+                is_tv=False,
+                tmdb_runtime=d_obj.get("runtime"),
+                orig_lang=(d_obj.get("original_language") or "").lower(),
+                release_date=str(d_obj.get("release_date") or ""),
+                release_year=ry,
+            )
 
         return sim, sim * 0.75 + ys * 0.25 + pop + vote_bonus + bonus
 
@@ -773,6 +854,122 @@ class MediaResolver:
             fatal_risks=fatal,
             score=score,
             source_layer="L1_offline",
+        )
+
+    def _build_from_douban_only(
+        self,
+        rec: dict[str, Any],
+        queries: list,
+        plat_hint: Optional[dict],
+        *,
+        status: str = "fixed",
+        note: str = "",
+        source_layer: str = "L1_douban",
+        is_rerelease: bool = False,
+        score: float = 0.92,
+        media_info: Optional[dict[str, Any]] = None,
+    ) -> Optional[ResolvedMedia]:
+        """当 TMDB/IMDb 均未收录时，基于豆瓣精确条目构造 {douban-ID} 归档结果与标准 Emby NFO 元数据。"""
+        did = rec.get("douban_id")
+        if not did:
+            return None
+        try:
+            did_i = int(did)
+        except (TypeError, ValueError):
+            return None
+        if did_i <= 0:
+            return None
+
+        title_best = (
+            rec.get("title_douban_zh")
+            or rec.get("title_best_zh")
+            or rec.get("title_original")
+            or rec.get("title_en")
+            or f"Douban-{did_i}"
+        ).strip()
+        all_titles = list(dict.fromkeys([
+            t for t in [
+                rec.get("title_douban_zh"), rec.get("title_best_zh"),
+                rec.get("title_en"), rec.get("title_original"),
+            ] + list(rec.get("aliases") or []) if t
+        ]))
+        yr = rec.get("year")
+        countries = _normalize_countries(rec.get("countries"))
+        ol = (rec.get("original_language") or "").lower()
+        if not ol:
+            langs_raw = " ".join(str(x) for x in (rec.get("languages") or ()))
+            if any(k in langs_raw for k in ("汉语", "普通话", "国语", "华语", "中文")):
+                ol = "zh"
+            elif "粤语" in langs_raw:
+                ol = "cn"
+            elif countries & {"CN", "TW", "HK"}:
+                ol = "zh"
+        genres = set(rec.get("genres") or [])
+        risks, fatal = self._detect_risks(
+            False, all_titles, yr, ol, countries, genres, queries, plat_hint, None,
+            is_rerelease=is_rerelease,
+        )
+        rt = rec.get("runtime")
+        if media_info and rt:
+            mi_b = score_media_info_match(
+                media_info,
+                is_tv=False,
+                tmdb_runtime=rt,
+                orig_lang=ol,
+                release_date=str(rec.get("release_date") or ""),
+                release_year=yr,
+            )
+            if mi_b <= -0.18:
+                msg = f"片长差异(MI {media_info.get('duration_min')}m vs 豆瓣 {rt}m)"
+                risks.append(msg)
+                fatal.append(msg)
+
+        folder = build_folder_name(title_best, yr, None, False, douban_id=did_i)
+        core_titles = [t for t in (title_best, rec.get("title_en"), rec.get("title_original")) if t]
+        is_conc = detect_is_concert(core_titles, genres=genres)
+        raw_countries = [str(c).strip() for c in (rec.get("countries") or ()) if str(c or "").strip()]
+        nfo_meta: dict[str, Any] = {
+            "media_type": "movie",
+            "douban_id": did_i,
+            "imdb_id": str(rec.get("imdb_id") or "").strip(),
+            "title": title_best,
+            "original_title": str(rec.get("title_original") or title_best).strip(),
+            "year": yr,
+            "release_date": str(rec.get("release_date") or "").strip(),
+            "runtime": rt,
+            "overview": str(rec.get("overview_zh") or rec.get("overview") or "").strip(),
+            "genres": [str(g).strip() for g in (rec.get("genres") or ()) if str(g or "").strip()],
+            "countries": raw_countries or sorted(countries),
+            "directors": [str(d).strip() for d in (rec.get("directors") or ()) if str(d or "").strip()],
+            "cast": [str(a).strip() for a in (rec.get("cast") or ()) if str(a or "").strip()][:15],
+            "douban_rating": rec.get("douban_rating"),
+            "douban_votes": rec.get("douban_votes"),
+            "imdb_rating": rec.get("imdb_rating"),
+            "imdb_votes": rec.get("imdb_votes"),
+            "poster_url": str(rec.get("poster_douban") or rec.get("poster_url") or "").strip(),
+        }
+        eff_status = "review" if (fatal or len(risks) >= 2) else status
+        return ResolvedMedia(
+            media_type="movie",
+            tmdb_id=None,
+            imdb_id=rec.get("imdb_id"),
+            douban_id=did_i,
+            title_best=title_best,
+            year=yr,
+            folder_name=folder,
+            series_category="",
+            is_concert=is_conc,
+            original_language=ol,
+            countries=tuple(sorted(countries)),
+            all_titles=all_titles,
+            title_hints=tuple(t for t in (title_best, rec.get("title_en"), rec.get("title_original")) if t),
+            status=eff_status,
+            note=note or f"豆瓣兜底(TMDB未收录, douban-{did_i})",
+            risks=risks,
+            fatal_risks=fatal,
+            score=score,
+            source_layer=source_layer,
+            nfo_meta=nfo_meta,
         )
 
     # ---------- 延后安全 Write-Through 回写（决策与文件移动成功后再统一提交） ----------
@@ -1028,6 +1225,8 @@ class MediaResolver:
     def _search_tmdb_tv(
         self, queries: list, plat_hint: Optional[dict], local_season_counts: Optional[dict],
         orig_queries: Optional[list] = None,
+        include_adult: bool = False,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> tuple[float, float, Optional[int], str, bool]:
         """返回 (score, sim, tmdb_id, hit_note, is_ambiguous)。"""
         cand_pool: dict[int, tuple[dict, str, Optional[int], str, int]] = {}  # tid -> (item, src_q, src_y, src_lang, native_rank)
@@ -1040,9 +1239,9 @@ class MediaResolver:
             got_high = False
             if year:
                 # 先查首播年，未命中再查任意季/集播出年（兼容 S02+ 当季年）
-                res_y = self.tmdb.search_tv(q, year, lang, use_any_air_year=False)
+                res_y = self.tmdb.search_tv(q, year, lang, use_any_air_year=False, include_adult=include_adult)
                 if not res_y:
-                    res_y = self.tmdb.search_tv(q, year, lang, use_any_air_year=True)
+                    res_y = self.tmdb.search_tv(q, year, lang, use_any_air_year=True, include_adult=include_adult)
                 for idx_r, it in enumerate(res_y[:10]):
                     cand_pool.setdefault(it["id"], (it, q, year, lang, idx_r))
                     if it["id"] not in lang_top_ids[lang]:
@@ -1050,7 +1249,7 @@ class MediaResolver:
                     if title_sim(q, [it.get("name"), it.get("original_name")], is_tv=True) >= 0.92:
                         got_high = True
             if not got_high:
-                res_all = self.tmdb.search_tv(q, None, lang, page=1)
+                res_all = self.tmdb.search_tv(q, None, lang, page=1, include_adult=include_adult)
                 for idx_r, it in enumerate(res_all[:14]):
                     cand_pool.setdefault(it["id"], (it, q, year, lang, 10 + idx_r))
                     if it["id"] not in lang_top_ids[lang]:
@@ -1060,7 +1259,7 @@ class MediaResolver:
                     default=0.0,
                 )
                 if best_p1 < 0.85 and len(res_all) >= 20:
-                    for idx_r, it in enumerate(self.tmdb.search_tv(q, None, lang, page=2)[:10]):
+                    for idx_r, it in enumerate(self.tmdb.search_tv(q, None, lang, page=2, include_adult=include_adult)[:10]):
                         cand_pool.setdefault(it["id"], (it, q, year, lang, 30 + idx_r))
 
         if not cand_pool:
@@ -1071,13 +1270,13 @@ class MediaResolver:
         for tid, (it, src_q, src_y, src_lang, nrank) in cand_pool.items():
             best_sim, best_sc, best_q = 0.0, -9.0, src_q
             for q, _, y in queries:
-                s, c = self._score_tv_item(q, y or src_y, it, plat_hint=plat_hint)
+                s, c = self._score_tv_item(q, y or src_y, it, plat_hint=plat_hint, media_info=media_info)
                 if c > best_sc:
                     best_sim, best_sc, best_q = s, c, q
             prelim.append((best_sc, best_sim, tid, it, best_q, src_y))
         prelim.sort(key=lambda x: x[0], reverse=True)
 
-        need_tiebreak = (not file_year) or has_multi_lang or bool(plat_hint and (plat_hint["networks"] or plat_hint["is_asian_vod"] or plat_hint.get("explicit_region"))) or bool(local_season_counts)
+        need_tiebreak = (not file_year) or has_multi_lang or bool(media_info) or bool(plat_hint and (plat_hint["networks"] or plat_hint["is_asian_vod"] or plat_hint.get("explicit_region"))) or bool(local_season_counts)
         detail_limit = 8 if need_tiebreak else 5
         detail_tids: set[int] = {tid for _, _, tid, _, _, _ in prelim[:detail_limit]}
         # 多语种双名保护：确保中文查询与英文查询各自的头部候选均能拉详情参与跨语种互验，防单语种冷门同名剧挤出正主
@@ -1097,7 +1296,8 @@ class MediaResolver:
                 for q, _, y in queries:
                     s, c = self._score_tv_item(
                         q, y or src_y, it, alts,
-                        plat_hint=plat_hint, local_season_counts=local_season_counts, details=d_extra,
+                        plat_hint=plat_hint, local_season_counts=local_season_counts,
+                        details=d_extra, media_info=media_info,
                     )
                     if c > sc2:
                         sim2, sc2, q2 = s, c, q
@@ -1131,6 +1331,8 @@ class MediaResolver:
     def _search_tmdb_movie(
         self, queries: list, plat_hint: Optional[dict] = None,
         orig_queries: Optional[list] = None,
+        include_adult: bool = False,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> tuple[float, float, Optional[int], str, bool]:
         """返回 (score, sim, tmdb_id, hit_note, is_ambiguous)。"""
         cand_pool: dict[int, tuple[dict, str, Optional[int], int]] = {}  # tid -> (item, src_q, src_y, native_rank)
@@ -1142,7 +1344,7 @@ class MediaResolver:
         for q, lang, year in queries:
             got_strong = False
             if year:
-                res_y = self.tmdb.search_movie(q, year, lang)
+                res_y = self.tmdb.search_movie(q, year, lang, include_adult=include_adult)
                 for idx_r, it in enumerate(res_y[:20]):
                     cand_pool.setdefault(it["id"], (it, q, year, idx_r))
                     sim_r = title_sim(q, [it.get("title"), it.get("original_title")], is_tv=False)
@@ -1153,15 +1355,15 @@ class MediaResolver:
                     if sim_r >= 0.92 and votes_r >= 20 and asian_ok:
                         got_strong = True
             if not got_strong:
-                res_all = self.tmdb.search_movie(q, None, lang, page=1)
+                res_all = self.tmdb.search_movie(q, None, lang, page=1, include_adult=include_adult)
                 for idx_r, it in enumerate(res_all[:20]):
                     cand_pool.setdefault(it["id"], (it, q, year, 20 + idx_r))
                 best_p1 = max(
                     (title_sim(q, [it.get("title"), it.get("original_title")], is_tv=False) for it in res_all[:20]),
                     default=0.0,
                 )
-                if best_p1 < 0.85 and len(res_all) >= 20:
-                    for idx_r, it in enumerate(self.tmdb.search_movie(q, None, lang, page=2)[:10]):
+                if (best_p1 < 0.85 or (bool(media_info) and not file_year)) and len(res_all) >= 20:
+                    for idx_r, it in enumerate(self.tmdb.search_movie(q, None, lang, page=2, include_adult=include_adult)[:15]):
                         cand_pool.setdefault(it["id"], (it, q, year, 40 + idx_r))
 
         if not cand_pool:
@@ -1171,19 +1373,19 @@ class MediaResolver:
         for tid, (it, src_q, src_y, native_rank) in cand_pool.items():
             best_sim, best_sc, best_q = 0.0, -9.0, src_q
             for q, _, y in queries:
-                s, c = self._score_movie_item(q, y or src_y, it, plat_hint=plat_hint)
+                s, c = self._score_movie_item(q, y or src_y, it, plat_hint=plat_hint, media_info=media_info)
                 if c > best_sc:
                     best_sim, best_sc, best_q = s, c, q
             prelim.append((best_sc, best_sim, tid, it, best_q, src_y, native_rank))
         prelim.sort(key=lambda x: x[0], reverse=True)
 
-        # 同时保护“初筛前 8 名”与“TMDB 原生排名前 6 名/亚洲语种命中”（防 alternative_titles 命中的亚洲正片在拉详情前被挤掉）
+        # 同时保护“初筛前 8 名（有 MediaInfo 时扩至 14 名以防经典老片排在后位）”与“TMDB 原生排名前 6 名/亚洲语种命中”
         detail_tids: set[int] = set()
-        detail_limit = 8 if (not file_year or has_multi_lang or is_asian_vod) else 5
+        detail_limit = 14 if media_info else (8 if (not file_year or has_multi_lang or is_asian_vod) else 5)
         for _, _, tid, _, _, _, _ in prelim[:detail_limit]:
             detail_tids.add(tid)
         for _, _, tid, it, _, _, nrank in sorted(prelim, key=lambda x: x[6]):
-            if len(detail_tids) >= 14:
+            if len(detail_tids) >= (18 if media_info else 14):
                 break
             if nrank < 6:
                 detail_tids.add(tid)
@@ -1199,13 +1401,17 @@ class MediaResolver:
                 or has_multi_lang
                 or not file_year
                 or is_asian_vod
+                or bool(media_info)
                 or (file_year and tmdb_item_year(it, False) != file_year)
             ):
                 d_extra = self.tmdb.movie_details(tid)
                 alts = self.tmdb.all_titles(d_extra, is_tv=False) if d_extra else []
                 sim2, sc2, q2 = sim, -9.0, best_q
                 for q, _, y in queries:
-                    s, c = self._score_movie_item(q, y or src_y, it, alts, plat_hint=plat_hint, details=d_extra)
+                    s, c = self._score_movie_item(
+                        q, y or src_y, it, alts,
+                        plat_hint=plat_hint, details=d_extra, media_info=media_info,
+                    )
                     if c > sc2:
                         sim2, sc2, q2 = s, c, q
                 if d_extra and has_multi_lang:
@@ -1237,8 +1443,16 @@ class MediaResolver:
                 and top_votes >= 150
                 and top_votes >= max(sec_votes, 1) * 8
             )
+            # 无年份时：#1 为精确片名且具备基础票数，而 #2 为 0 票非精确近似名（如 Sincere Heart vs 0 票 Sincere's Heart），不构成歧义
+            sec_zero_near_miss = (
+                sec_votes == 0
+                and top_votes >= 5
+                and top[1] >= 0.99
+                and sec[1] < 0.99
+            )
             if not file_year and top[1] >= 0.90 and sec[1] >= 0.90 and (top[0] - sec[0]) < 0.06:
-                is_ambig = True
+                if not sec_zero_near_miss:
+                    is_ambig = True
             elif file_year and top[1] >= 0.95 and sec[1] >= 0.95 and top[4] and sec[4] and top[4] == sec[4] and (top[0] - sec[0]) < 0.06:
                 if not votes_dominant:
                     is_ambig = True
@@ -1383,6 +1597,7 @@ class MediaResolver:
         has_multi_ep_evidence: bool = False,
         has_tv_hint: bool = False,
         has_sp_hint: bool = False,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> Optional[ResolvedMedia]:
         """
         主解析入口：
@@ -1393,6 +1608,19 @@ class MediaResolver:
           5. 对称类型纠偏（movie <-> tv）
         """
         self.tmdb.reset_error_flag()
+        queries = list(queries)
+        if media_info:
+            if not imdb_id and media_info.get("imdb_id"):
+                imdb_id = str(media_info["imdb_id"]).lower()
+                imdb_from_nfo = True
+            ct = str(media_info.get("container_title") or "").strip()
+            if ct:
+                seen_q = {(norm(q), lang, y) for q, lang, y in queries}
+                for q_c, l_c, y_c in build_queries([ct]):
+                    kc = (norm(q_c), l_c, y_c)
+                    if q_c and kc not in seen_q:
+                        seen_q.add(kc)
+                        queries.append((q_c, l_c, y_c))
         file_year = next((y for _, _, y in queries if y), None)
 
         # ===== 0. 人工别名/钉选表 overrides.json（解决流媒体自拟英文名未入 TMDB 等问题） =====
@@ -1440,7 +1668,8 @@ class MediaResolver:
             if res:
                 return res
 
-        # ===== 1.5 NFO / 目录自带 douban_id（L1/L2 直接跳板） =====
+        # ===== 1.5 NFO / 目录自带 douban_id（L1/L2 直接跳板；若仅豆瓣收录则保留作兜底锚点） =====
+        anchored_douban_rec: Optional[dict[str, Any]] = None
         if douban_id and self.meta.enabled:
             drec = self.meta.get_by_douban(douban_id)
             if drec:
@@ -1461,14 +1690,20 @@ class MediaResolver:
                     )
                     if r and not _should_review(r):
                         return r
+                elif eff_type == "movie":
+                    anchored_douban_rec = drec
 
         # ===== 2. 按初判类型解析 =====
         res = self._resolve_for_type(
             initial_type, queries, old_tmdb_id, file_year, plat_hint, local_season_counts,
             is_rerelease=is_rerelease, explicit_seasons=explicit_seasons,
             ignore_neg_cache=ignore_neg_cache, allow_type_switch=allow_type_switch,
+            media_info=media_info,
         )
         if res and not _should_review(res):
+            mi_tag = format_media_hint_tag(media_info)
+            if mi_tag and mi_tag not in res.note:
+                res.note = f"{res.note} [{mi_tag}]"
             return res
 
         # ===== 3. 对称混排兜底（movie <-> tv） =====
@@ -1485,6 +1720,8 @@ class MediaResolver:
                         "tv", queries, None, file_year, plat_hint, local_season_counts,
                         is_rerelease=is_rerelease, explicit_seasons=explicit_seasons,
                         ignore_neg_cache=ignore_neg_cache, allow_type_switch=False,
+                        allow_adult_fallback=bool(has_tv_hint),
+                        media_info=media_info,
                     )
                     if alt and not alt.risks and not alt.fatal_risks:
                         # 守卫 B：无 SP/OVA 特别篇标记且带文件年份时，禁止跨多年错配老剧（如 2021/2022 单片配给 1979/2009/2010/2014 老剧）
@@ -1507,6 +1744,7 @@ class MediaResolver:
                     "movie", queries, None, file_year, plat_hint, None,
                     is_rerelease=is_rerelease, explicit_seasons=None,
                     ignore_neg_cache=ignore_neg_cache, allow_type_switch=False,
+                    media_info=media_info,
                 )
                 if alt and not alt.risks and not alt.fatal_risks:
                     alt.note = f"[自动纠偏为电影] {alt.note}"
@@ -1515,7 +1753,24 @@ class MediaResolver:
         if res:
             if _should_review(res):
                 res.status = "review"
+            mi_tag = format_media_hint_tag(media_info)
+            if mi_tag and mi_tag not in res.note:
+                res.note = f"{res.note} [{mi_tag}]"
             return res
+
+        # 已有 {douban-ID} 锚定且 TMDB 仍未收录时，保留纯豆瓣归档与 NFO
+        if anchored_douban_rec is not None and initial_type == "movie":
+            db_keep = self._build_from_douban_only(
+                anchored_douban_rec, queries, plat_hint,
+                status="ok", note=f"离线豆瓣锚定保留(TMDB未收录, douban-{douban_id})",
+                source_layer="L1_douban", is_rerelease=is_rerelease, score=0.95,
+                media_info=media_info,
+            )
+            if db_keep:
+                mi_tag = format_media_hint_tag(media_info)
+                if mi_tag and mi_tag not in db_keep.note:
+                    db_keep.note = f"{db_keep.note} [{mi_tag}]"
+                return db_keep
 
         # 仅在 TMDB 确实可用且本轮无任何瞬时网络/限流/认证异常时才写入负缓存
         if (
@@ -1671,6 +1926,8 @@ class MediaResolver:
         explicit_seasons: Optional[set[int]] = None,
         ignore_neg_cache: bool = False,
         allow_type_switch: bool = False,
+        allow_adult_fallback: bool = True,
+        media_info: Optional[dict[str, Any]] = None,
     ) -> Optional[ResolvedMedia]:
         is_tv = (media_type == "tv")
 
@@ -1733,9 +1990,10 @@ class MediaResolver:
                     old_res = cand_old
 
         # --- Step B: L1 离线主库标题检索 + 无年份歧义/跨年跨区保护 + L2 半命中跳板 ---
-        l2_douban_hint = None  # (douban_id, title_zh, title_orig, year)
+        l2_douban_hint = None  # (douban_id, title_zh, title_orig, year, aliases)
         l1_candidates: dict[int, tuple[float, float, ResolvedMedia, bool]] = {}
         ra_cands: dict[int, tuple[float, ResolvedMedia]] = {}  # 仅别名通道召回、待在线复核的候选（回落用）
+        douban_only_cands: dict[int, tuple[float, float, dict[str, Any]]] = {}  # TMDB 未收录的离线纯豆瓣高置信候选（Step G 兜底用）
         if queries and self.meta.enabled:
             for q, _, y in queries[:3]:
                 hits = self.meta.search_title(q, year=y, media_type=media_type, limit=8)
@@ -1781,13 +2039,20 @@ class MediaResolver:
                         if cand and not cand.risks and not cand.fatal_risks:
                             y_bonus = 0.25 if (y and ry == y) else (0.12 if (y and ry and abs(y - ry) == 1) else 0.0)
                             cl_bonus = self._cross_lingual_adjust(queries, cand.all_titles, is_tv=is_tv)
-                            # 中英双名互验守卫：输入同时给出中英文名，但离线候选另一语种严重不符（如港剧《天命》撞韩剧《天命 The Fugitive of Joseon》），
-                            # 严禁在 L1 离线直接定案，交由在线 TMDB 多语种联合搜索裁决！
-                            cand_shortcut = can_shortcut and not (cl_bonus < 0 and self.tmdb.enabled)
-                            reg_bonus = 0.10 if (plat_hint and plat_hint.get("is_asian_vod") and rec_is_asian) else 0.0
+                            mi_bonus_l1 = score_media_info_match(
+                                media_info,
+                                is_tv=is_tv,
+                                tmdb_runtime=rec.get("runtime"),
+                                orig_lang=rec_ol,
+                                release_date=str(rec.get("release_date") or ""),
+                                release_year=ry,
+                            ) if media_info else 0.0
+                            # 中英双名互验守卫 + MediaInfo 物理证据冲突守卫：若离线候选与真实片长/音轨明显冲突，交由在线 TMDB 精排裁决
+                            cand_shortcut = can_shortcut and not (cl_bonus < 0 and self.tmdb.enabled) and not (mi_bonus_l1 <= -0.10 and self.tmdb.enabled)
+                            reg_bonus = 0.10 if (plat_hint and plat_hint.get("is_asian_vod") and rec_is_asian and not audio_langs_suppress_asian_vod(media_info)) else 0.0
                             rec_votes = int(rec.get("tmdb_votes") or 0)
                             v_bonus = min(math.log10(rec_votes + 1) / 4.0, 1.0) * 0.05 if not is_tv else 0.0
-                            rank_sc = sim * 0.75 + y_bonus + cl_bonus + reg_bonus + v_bonus
+                            rank_sc = sim * 0.75 + y_bonus + cl_bonus + reg_bonus + v_bonus + mi_bonus_l1
                             cand.score = rank_sc
                             if rtid not in l1_candidates or rank_sc > l1_candidates[rtid][0]:
                                 l1_candidates[rtid] = (rank_sc, sim, cand, cand_shortcut, rec_votes)
@@ -1804,13 +2069,34 @@ class MediaResolver:
                             if r_yr_ok:
                                 r.note = f"L2离线IMDb跳板({rec['imdb_id']}) -> {r.note}"
                                 return r
-                    elif l2_douban_hint is None and rec.get("douban_id") and can_shortcut:
-                        l2_douban_hint = (
-                            rec.get("douban_id"),
-                            rec.get("title_douban_zh") or rec.get("title_best_zh"),
-                            rec.get("title_original") or rec.get("title_en"),
-                            ry,
-                        )
+                    elif rec.get("douban_id") and (can_shortcut or (exact_yr_ok and region_safe and sim >= 0.90)):
+                        # 即使豆瓣独有记录票数为 0，也提取其别名（如 请神灯1 -> 奇幻房东之请神灯）作为 TMDB 检索跳板词（后续仍走全量风控）
+                        if l2_douban_hint is None:
+                            l2_aliases = [
+                                str(a).strip() for a in (rec.get("aliases") or [])
+                                if str(a).strip() and norm(str(a)) != norm(q)
+                            ][:4]
+                            l2_douban_hint = (
+                                rec.get("douban_id"),
+                                rec.get("title_douban_zh") or rec.get("title_best_zh"),
+                                rec.get("title_original") or rec.get("title_en"),
+                                ry,
+                                l2_aliases,
+                            )
+                        if not is_tv and not rec.get("tmdb_id") and not rec.get("imdb_id"):
+                            try:
+                                did_k = int(rec["douban_id"])
+                            except (TypeError, ValueError):
+                                did_k = 0
+                            if did_k > 0 and (file_year or sim >= 0.95):
+                                y_b_db = 0.25 if (y and ry == y) else (0.10 if (y and ry and abs(y - ry) == 1) else 0.0)
+                                mi_b_db = score_media_info_match(
+                                    media_info, is_tv=False, tmdb_runtime=rec.get("runtime"),
+                                    orig_lang=rec_ol, release_date=str(rec.get("release_date") or ""), release_year=ry,
+                                ) if media_info else 0.0
+                                sc_db = sim * 0.75 + y_b_db + mi_b_db
+                                if did_k not in douban_only_cands or sc_db > douban_only_cands[did_k][0]:
+                                    douban_only_cands[did_k] = (sc_db, sim, rec)
 
         if l1_candidates:
             ranked_l1 = sorted(l1_candidates.values(), key=lambda x: x[0], reverse=True)
@@ -1840,23 +2126,38 @@ class MediaResolver:
             if ck and self.meta.is_negative_cached(ck):
                 return None
 
-        # --- Step D: L3 在线 TMDB 多语种联合搜索（融合 L2 豆瓣跳板词） ---
+        # --- Step D: L3 在线 TMDB 多语种联合搜索（融合 L2 豆瓣跳板词与别名） ---
         search_queries = list(queries)
         if l2_douban_hint:
             self.meta.inc_stat("l2_bridge_hits")
-            _, lzh, lorig, lyr = l2_douban_hint
+            _, lzh, lorig, lyr, l_aliases = l2_douban_hint
+            seen_sq = {(norm(sq), sy) for sq, _, sy in search_queries}
+            for al in reversed(l_aliases or ()):
+                al_t = strip_season_title(al) if is_tv else al
+                al_lang = "zh-CN" if CJK_RE.search(al_t) else "en-US"
+                ak = (norm(al_t), lyr or file_year)
+                if al_t and ak not in seen_sq:
+                    seen_sq.add(ak)
+                    search_queries.insert(0, (al_t, al_lang, lyr or file_year))
             if lorig:
-                search_queries.insert(0, (lorig, "en-US", lyr or file_year))
+                ak = (norm(lorig), lyr or file_year)
+                if ak not in seen_sq:
+                    seen_sq.add(ak)
+                    search_queries.insert(0, (lorig, "en-US", lyr or file_year))
             if lzh:
-                search_queries.insert(0, (strip_season_title(lzh) if is_tv else lzh, "zh-CN", lyr or file_year))
+                lzh_t = strip_season_title(lzh) if is_tv else lzh
+                ak = (norm(lzh_t), lyr or file_year)
+                if lzh_t and ak not in seen_sq:
+                    seen_sq.add(ak)
+                    search_queries.insert(0, (lzh_t, "zh-CN", lyr or file_year))
 
         if is_tv:
             sc, sim, new_tid, hit_note, is_ambig = self._search_tmdb_tv(
-                search_queries, plat_hint, local_season_counts, orig_queries=queries
+                search_queries, plat_hint, local_season_counts, orig_queries=queries, media_info=media_info
             )
         else:
             sc, sim, new_tid, hit_note, is_ambig = self._search_tmdb_movie(
-                search_queries, plat_hint=plat_hint, orig_queries=queries
+                search_queries, plat_hint=plat_hint, orig_queries=queries, media_info=media_info
             )
 
         cand_res = None
@@ -1927,7 +2228,16 @@ class MediaResolver:
             return cand_res
 
         # --- Step E: 豆瓣在线复核兜底（当 TMDB 未匹配或仍有风控风险时） ---
-        db_res = self._resolve_via_douban_online(
+        # 若文件本身无年份、无中文片名与地区约束，且 TMDB 已因“无年份同名歧义”标为待复核（如 Beast / Resurrected），
+        # 豆瓣同样无法在无年份前提下可靠消歧，严禁让豆瓣用任意热门新年份版本覆盖并洗白该歧义风险！
+        skip_db_for_yearless_ambig = bool(
+            cand_res is not None
+            and file_year is None
+            and cand_res.fatal_risks == ["无年份同名歧义(多候选并列)"]
+            and not any(lang == "zh-CN" for _, lang, _ in queries)
+            and not (plat_hint and (plat_hint.get("explicit_region") or plat_hint.get("is_asian_vod")))
+        )
+        db_res = None if skip_db_for_yearless_ambig else self._resolve_via_douban_online(
             media_type, queries, plat_hint, local_season_counts,
             cur_res=cand_res, is_rerelease=is_rerelease, explicit_seasons=explicit_seasons,
         )
@@ -1938,6 +2248,60 @@ class MediaResolver:
             if _should_review(cand_res):
                 cand_res.status = "review"
             return cand_res
+
+        # --- Step E.5: TMDB 含软色情/成人（softcore/adult）二次兜底（仅在常规 TMDB 与豆瓣均未命中时触发） ---
+        # 解决 TMDB 将日活浪漫情色/粉红/部分欧洲经典片标为 softcore=true 并在 include_adult=false 时直接过滤返回空的问题
+        if allow_adult_fallback and self.tmdb.enabled and search_queries:
+            if is_tv:
+                a_sc, a_sim, a_tid, a_note, a_ambig = self._search_tmdb_tv(
+                    search_queries, plat_hint, local_season_counts,
+                    orig_queries=queries, include_adult=True, media_info=media_info,
+                )
+            else:
+                a_sc, a_sim, a_tid, a_note, a_ambig = self._search_tmdb_movie(
+                    search_queries, plat_hint=plat_hint,
+                    orig_queries=queries, include_adult=True, media_info=media_info,
+                )
+            min_a_sim = 0.85 if file_year else 0.92
+            if a_tid and a_sc >= MATCH_THRESHOLD and a_sim >= min_a_sim and a_tid != old_tmdb_id:
+                nd_a = self.tmdb.tv_details(a_tid) if is_tv else self.tmdb.movie_details(a_tid)
+                if nd_a:
+                    is_hard_adult = bool(nd_a.get("adult"))
+                    nty_a = tmdb_item_year(nd_a, is_tv)
+                    rel_years_a = self.tmdb.release_years(nd_a) if not is_tv else set()
+                    yr_ok_a = (
+                        is_tv
+                        or (not file_year)
+                        or (not nty_a)
+                        or abs(file_year - nty_a) <= 1
+                        or any(abs(file_year - ry) <= 1 for ry in rel_years_a)
+                        or (is_rerelease and a_sim >= 0.92 and file_year >= nty_a)
+                        or any(str(file_year) in t for t in self.tmdb.all_titles(nd_a, is_tv=False))
+                    )
+                    hard_ok = (not is_hard_adult) or (a_sim >= 0.95)
+                    if yr_ok_a and hard_ok:
+                        extra_f = []
+                        if a_ambig:
+                            extra_f.append("同名同年歧义(多候选并列)" if file_year else "无年份同名歧义(多候选并列)")
+                        if is_hard_adult and not file_year:
+                            extra_f.append("无年份成人条目兜底命中(待复核)")
+                        tag_a = "含成人检索" if is_hard_adult else "含软色情检索"
+                        cand_a = self._finalize_from_tmdb(
+                            nd_a, is_tv, queries, plat_hint, local_season_counts,
+                            "fixed", f"在线TMDB[{tag_a}]匹配({a_note}, sc={a_sc:.2f})",
+                            "L2_bridge" if l2_douban_hint else "L3_online",
+                            hint_douban_id=(l2_douban_hint[0] if l2_douban_hint else None),
+                            hint_douban_zh=(l2_douban_hint[1] if l2_douban_hint else None),
+                            allow_writeback=(not extra_f),
+                            is_anchored=False,
+                            is_rerelease=is_rerelease,
+                            explicit_seasons=explicit_seasons,
+                            score=a_sc,
+                            extra_fatal=extra_f or None,
+                        )
+                        if _should_review(cand_a):
+                            cand_a.status = "review"
+                        return cand_a
 
         # --- Step F: 在线 TMDB / 豆瓣均无结果（拼音名、台标名等 TMDB 搜不到的发布名）-> 回落采用别名通道候选 ---
         if ra_cands:
@@ -1952,6 +2316,57 @@ class MediaResolver:
                     top_ra.fatal_risks.append(msg)
                     top_ra.status = "review"
             return top_ra
+        # --- Step G: 纯豆瓣兜底归档（仅在 TMDB/IMDb/软色情/别名全部未命中时，为 TMDB 未收录电影生成 {douban-ID} + NFO） ---
+        if not is_tv and not old_tmdb_id:
+            if douban_only_cands:
+                ranked_db = sorted(douban_only_cands.values(), key=lambda x: x[0], reverse=True)
+                top_sc_db, top_sim_db, top_rec_db = ranked_db[0]
+                is_clear_db = (
+                    len(ranked_db) == 1
+                    or (file_year and (top_sc_db - ranked_db[1][0]) >= 0.06)
+                    or (top_sc_db - ranked_db[1][0]) >= 0.12
+                )
+                if is_clear_db and top_sim_db >= (0.88 if file_year else 0.95):
+                    built_db = self._build_from_douban_only(
+                        top_rec_db, queries, plat_hint,
+                        status="fixed",
+                        note=f"离线豆瓣兜底(TMDB未收录, douban-{top_rec_db.get('douban_id')}, sim={top_sim_db:.2f})",
+                        source_layer="L1_douban",
+                        is_rerelease=is_rerelease,
+                        score=top_sc_db,
+                        media_info=media_info,
+                    )
+                    if built_db and not built_db.fatal_risks:
+                        return built_db
+            elif self.douban.enabled and queries and file_year:
+                # 若离线库缺失但在线豆瓣命中（复用 Step E 内存缓存，0 额外请求），同样兜底生成 {douban-ID} + NFO
+                db_live_cands = self.douban.suggest_candidates(queries, expect_tv=False, plat_hint=plat_hint)
+                for cn_t, dy, regs, did, _sno, db_note in db_live_cands:
+                    if not did or not dy or abs(int(file_year) - int(dy)) > 1:
+                        continue
+                    enr = self.meta.get_by_douban(int(did), media_type="movie") if self.meta.enabled else None
+                    if enr and enr.get("tmdb_id"):
+                        continue
+                    rec_live = dict(enr) if enr else {
+                        "douban_id": int(did),
+                        "title_douban_zh": cn_t,
+                        "title_best_zh": cn_t,
+                        "title_original": cn_t,
+                        "year": int(dy),
+                        "countries": sorted(regs),
+                        "aliases": [cn_t],
+                    }
+                    built_live_db = self._build_from_douban_only(
+                        rec_live, queries, plat_hint,
+                        status="fixed",
+                        note=f"在线豆瓣兜底(TMDB未收录, {db_note})",
+                        source_layer="L3_douban",
+                        is_rerelease=is_rerelease,
+                        score=0.90,
+                        media_info=media_info,
+                    )
+                    if built_live_db and not built_live_db.fatal_risks and len(built_live_db.risks) < 2:
+                        return built_live_db
         return None
 
     def _resolve_via_douban_online(
@@ -1978,13 +2393,22 @@ class MediaResolver:
         best_pick = None  # (rank_key, trial, d, did, cn_title, sno)
 
         for cn_title, dy, regs, did, sno, db_note in cands:
-            q_list = [(cn_title, "zh-CN", dy)]
-            if is_tv:
-                sc, sim, tid, _, _ = self._search_tmdb_tv(q_list, plat_hint, local_season_counts)
-            else:
-                sc, sim, tid, _, _ = self._search_tmdb_movie(q_list, plat_hint=plat_hint)
-            if not tid or sim < 0.85 or sc < FIX_MIN_SCORE or tid == cur_tid:
-                continue
+            tid, sc, sim = None, 0.0, 0.0
+            # 优先通过离线库 douban_id 直接桥接精确 tmdb_id，避免泛中文片名（如 坚不可摧）在 TMDB 同名撞车
+            if did and self.meta.enabled:
+                db_rec = self.meta.get_by_douban(int(did), media_type=media_type)
+                if db_rec and db_rec.get("tmdb_id"):
+                    cand_tid = int(db_rec["tmdb_id"])
+                    if cand_tid != cur_tid:
+                        tid, sc, sim = cand_tid, 1.0, 1.0
+            if not tid:
+                q_list = [(cn_title, "zh-CN", dy)]
+                if is_tv:
+                    sc, sim, tid, _, _ = self._search_tmdb_tv(q_list, plat_hint, local_season_counts)
+                else:
+                    sc, sim, tid, _, _ = self._search_tmdb_movie(q_list, plat_hint=plat_hint)
+                if not tid or sim < 0.85 or sc < FIX_MIN_SCORE or tid == cur_tid:
+                    continue
             d = self.tmdb.tv_details(tid) if is_tv else self.tmdb.movie_details(tid)
             if not d:
                 continue

@@ -156,6 +156,7 @@ _TIDY_MERGE_KEYS: tuple[str, ...] = (
     "default_mode",
     "movie_target_mapping",
     "movie_compare_mappings",
+    "douban_movie_target",
     "concert_target_mapping",
     "concert_compare_mappings",
     "series_target_mappings",

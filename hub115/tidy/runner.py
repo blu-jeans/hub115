@@ -42,6 +42,7 @@ class TidyRunner:
         logger: Optional[Callable[[str], None]] = None,
         # on_cloud_changed(cids, *, final: bool, ops_log: list[str], job_key: str, kind: str)
         on_cloud_changed: Optional[Callable[..., Any]] = None,
+        on_cloud_idle: Optional[Callable[[], None]] = None,
         on_config_reloaded: Optional[Callable[[], None]] = None,
         on_fs_ops: Optional[Callable[[], None]] = None,
     ):
@@ -49,6 +50,7 @@ class TidyRunner:
         self._repo_root = Path(repo_root)
         self._logger = logger
         self._on_cloud_changed = on_cloud_changed
+        self._on_cloud_idle = on_cloud_idle
         self._on_config_reloaded = on_config_reloaded
         self._on_fs_ops = on_fs_ops
 
@@ -222,10 +224,19 @@ class TidyRunner:
                 self._active_kind = kind
 
             try:
+                last_poll_db = 0.0
                 while proc.poll() is None:
                     if self._stop.is_set():
                         break
-                    time.sleep(1.0)
+                    try:
+                        proc.wait(timeout=0.3)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    now_m = time.monotonic()
+                    if (now_m - last_poll_db) < 0.9:
+                        continue
+                    last_poll_db = now_m
                     try:
                         conn = connect(cfg.db_path, readonly=True)
                         try:
@@ -263,13 +274,18 @@ class TidyRunner:
                 else:
                     rc = int(proc.returncode or 0)
             finally:
-                # 先通知云盘缓存（作业结束：ops 回放 + 定点对账，仅此一次），再清除活动作业状态，
-                # 消除子进程刚结束时新预览读到旧树的 1 秒竞态窗
+                # 先通知云盘缓存（作业结束：ops 回放 + 定点对账，仅此一次），再清除活动作业状态并立刻唤醒后台对账，
+                # 消除子进程刚结束时新预览读到旧树或对账被忙锁顺延 10s 的竞态窗
                 self._flush_touched_cids(job_dir, jid=jid, kind=kind, final=True)
                 with self._lock:
                     self._proc = None
                     self._active_job_id = None
                     self._active_kind = ""
+                if self._on_cloud_idle is not None and kind in ("apply", "undo_cloud"):
+                    try:
+                        self._on_cloud_idle()
+                    except Exception:
+                        pass
 
         # 兜底：若子进程异常崩溃未更新终态，由 runner 补标失败/中断/取消
         try:

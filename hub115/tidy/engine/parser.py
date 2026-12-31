@@ -52,30 +52,33 @@ def _is_year_like_ep(val: int) -> bool:
     return 1900 <= val <= 2099
 
 
-# 无条件技术/编码/平台截断词（移除易误伤真实片名的 complete/extended/unrated/uncut/remastered/friday/vision/stan/mango/hybrid/bbc/itv/internal/pal/dvd，交由上下文版 EDITION_TAIL_RE 处理）
+# 无条件技术/编码/平台截断词（移除易误伤真实片名的 complete/extended/unrated/uncut/remastered/friday/vision/stan/mango/hybrid/bbc/itv/internal/pal/dvd/proper/criterion/peacock/paramount，交由上下文版 EDITION_TAIL_RE 处理）
 STOP_RE = re.compile(
     r"(?i)(?<![a-z0-9])("
     r"2160[pi]|1080[pi]|720p|576[pi]|480[pi]|4k|uhd|web-?dl|webdl|webrip|blu-?ray|bdrip|brrip|bdmv|remux|hdtv|hdrip|"
     r"dvd-?rip|dvd-?remux|dvd-?scr|dvd[59]|dvdr|ntsc|sdtv|pdtv|tvrip|vhsrip|ldrip|"
     r"x26[45]|h[ .]?26[45]|hevc|avc|av1|hi10p?|hdr\d*\+?|hlg|sdr|dv|dovi|dolby|edr|10-?bit|8-?bit|"
     r"ddp?[ .]?\d|dd\+\d|e-?ac-?3|ac3|dts|hdma|aac|atmos|truehd|flac|lpcm|"
-    r"proper|repack\d*|hfr|\d+fps|open[ ._-]?matte|criterion|"
+    r"repack\d*|hfr|\d+fps|open[ ._-]?matte|"
     r"iqiyi|iqy|amzn|dsnp|dscp|hmax|atvp|hulu|netflix|nf|yk|youku|tx|tencent|wetv|mgtv|sohu|migu|cctv|"
     r"baha|b-global|bili|bilibili|viki|viu|viutv|mytvsuper|mytvs|tvb|hkatv|hkopentv|nowtv|"
     r"myvideo|kktv|linetv|hami|catchplay|litv|gtv|settv|ftv|ttv|ctv|pts|gagaoolala|"
-    r"globoplay|tving|wavve|coupang|peacock|pcok|crav|hgtv|u-next|fod|tver|abema|wowow|nhk|at-x|bs11|"
-    r"crunchyroll|funimation|hidive|vudu|itunes|pmtp|paramount|ch4|skyf1(?:hd|uhd)?"
+    r"globoplay|tving|wavve|coupang|pcok|crav|hgtv|u-next|fod|tver|abema|wowow|nhk|at-x|bs11|"
+    r"crunchyroll|funimation|hidive|vudu|itunes|pmtp|ch4|skyf1(?:hd|uhd)?|brtb|britbox|giloo"
     r")(?![a-z0-9])"
 )
 
-# 易与片名冲突的版本/制式/平台词，仅在末尾或紧跟年份/季号/技术参数时截断（保护 A Complete Unknown / Uncut Gems / Freaky Friday / Pal Joey 等）
+# 易与片名冲突的版本/制式/平台词，仅在末尾或紧跟年份/季号/技术参数时截断（保护 A Complete Unknown / Uncut Gems / Freaky Friday / Pal Joey / A Proper Scandal / The Peacock 等）
 EDITION_TAIL_RE = re.compile(
     r"(?i)(?<![a-z0-9])(?:"
     r"complete[ ._-]+(?:series|seasons?|collection|pack|boxset)|"
     r"(?:complete|extended|unrated|uncut|remastered|director'?s?[ ._-]?cut|theatrical|special[ ._-]?edition|imax|"
     r"friday|vision|stan|mango|hybrid|internal|bbc|itv|pal|secam|dvd)"
-    r"(?=\s*(?:$|(?:19|20)\d{2}\b|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|remux|hdtv|sdtv|pdtv|dvd|"
-    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3))"
+    r"(?=\s*(?:$|(?:19|20)\d{2}\b|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|brrip|remux|hdtv|hdrip|sdtv|pdtv|tvrip|dvd|"
+    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3|proper|repack|internal))|"
+    r"(?:proper|criterion(?:[ ._-]+collection)?|peacock|paramount|web)"
+    r"(?=\s*(?:$|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|brrip|remux|hdtv|hdrip|sdtv|pdtv|tvrip|dvd|"
+    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3|proper|repack|internal|extended|unrated|uncut|remastered|hybrid|open[ ._-]?matte))"
     r")(?![a-z0-9])"
 )
 
@@ -519,6 +522,10 @@ def parse_release(raw: str) -> dict[str, Any]:
     name = TVDB_ID_DIR_RE.sub(" ", name)
     name = DOUBAN_ID_DIR_RE.sub(" ", name)
     name = strip_site_watermarks(name)
+    # 修复 PT 种子命名偶发的“片名+年份粘贴重复两遍”缺陷（如 The.Power.of.the.Dog.2021The.Power.of.the.Dog.2021.BluRay...）
+    m_dup_title = re.match(r"^(.{4,80}?(?:19|20)\d{2})\1(?=[._\-\s]|$)", name)
+    if m_dup_title:
+        name = m_dup_title.group(1) + name[m_dup_title.end():]
     name = strip_leading_groups(name)
     name = strip_tech_brackets(name)
 
@@ -676,8 +683,9 @@ def parse_release(raw: str) -> dict[str, Any]:
         if ko_cands:
             native.append((max(ko_cands, key=len), "ko-KR"))
 
-    # 英文名提取（有年份锚定时放行 1 字符/1 数字片名如 9 / M / X）
-    en = CJK_RE.sub(" ", head)
+    # 英文名提取（先剥离紧贴中文名末尾的续集数字如 "请神灯1 Gods Help" -> "Gods Help"；有年份锚定时放行 1 字符/纯数字或 "6 45" 这类斜杠数字片名）
+    en_head = re.sub(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])\d{1,2}(?=\s|$)", " ", head)
+    en = CJK_RE.sub(" ", en_head)
     en = re.sub(r"[\u3040-\u30ff\uac00-\ud7af]", " ", en)
     en = re.sub(r"[·：:！？，、]", " ", en)
     en = re.sub(r"\s+", " ", en).strip(" -+&")
@@ -688,6 +696,8 @@ def parse_release(raw: str) -> dict[str, Any]:
     elif en.isdigit():
         if not ((len(en) >= 2 and not en.startswith("0")) or (year and len(en) == 1)):
             en = ""
+    elif re.fullmatch(r"\d{1,3}(?:\s+\d{1,3}){1,2}", en) and year:
+        pass
     else:
         en = ""
 
@@ -720,6 +730,13 @@ def parse_release(raw: str) -> dict[str, Any]:
 
 
 def build_queries(sample_names: list[str]) -> list[tuple[str, str, Optional[int]]]:
+    _KEEP_TAIL_ONE_WORDS = {
+        "no", "number", "formula", "player", "level", "zone", "day", "year",
+        "minus", "plus", "force", "episode", "chapter", "season", "vol", "volume",
+        "room", "district", "sector", "stage", "round", "phase", "type", "class",
+        "grade", "tier", "area", "unit", "one", "a", "the", "of", "in", "on",
+        "to", "for", "at", "by", "and", "or", "vs",
+    }
     queries: list[tuple[str, str, Optional[int]]] = []
     seen = set()
     for n in sample_names:
@@ -729,15 +746,48 @@ def build_queries(sample_names: list[str]) -> list[tuple[str, str, Optional[int]
             x = x.strip()
             if x:
                 en_cands.append((x, info["year"]))
-                if info["year"] and re.search(rf"(?i){re.escape(x.split()[-1])}[ ._]+{info['year']}(?!\d)", n):
-                    en_cands.append((f"{x} {info['year']}", None))
+                # 纯数字对片名（如 6.45.2022 -> "6 45"），补充斜杠还原 "6/45"（文件名禁含 /）
+                if re.fullmatch(r"\d{1,3}\s+\d{1,3}", x):
+                    en_cands.append((re.sub(r"\s+", "/", x), info["year"]))
                 m_cc = re.match(r"^(.+?)\s+(?:US|UK|AU|NZ|CA|IL|FR|DE|ES|IT|JP|KR|CN|TW|HK)$", x, re.I)
                 if m_cc and len(norm(m_cc.group(1))) >= 3:
                     en_cands.append((m_cc.group(1).strip(), info["year"]))
-                # 兼容分部电影首部带尾部罗马数字 I（如 Happy Hour I -> 补充搜索 Happy Hour）
+                # 兼容分部/系列电影首部带尾部罗马数字 I、阿拉伯数字 1 或 Part 1/Pt 1（如 Enola Holmes 1 / Dune Part 1 / Happy Hour I）
                 m_rom1 = re.match(r"^(.+?)\s+I$", x)
                 if m_rom1 and len(norm(m_rom1.group(1))) >= 4:
                     en_cands.append((m_rom1.group(1).strip(), info["year"]))
+                m_pt1 = re.match(r"(?i)^(.+?)\s+(?:part|pt)\s*(?:1|i)$", x)
+                if m_pt1 and len(norm(m_pt1.group(1))) >= 4:
+                    en_cands.append((m_pt1.group(1).strip(), info["year"]))
+                m_num1 = re.match(r"^(.+?)\s+1$", x)
+                if m_num1 and len(norm(m_num1.group(1))) >= 4:
+                    prev_tok = re.split(r"[^a-zA-Z0-9]+", m_num1.group(1).strip())[-1].lower()
+                    if prev_tok not in _KEEP_TAIL_ONE_WORDS:
+                        en_cands.append((m_num1.group(1).strip(), info["year"]))
+                # 兼容 BritBox/BRTB 等发布在片名前后附加的 Film 消歧词（如 The Ipcress File Film / Film The Descent Part II）
+                m_film_tail = re.match(r"(?i)^(.+?)\s+film$", x)
+                if m_film_tail and len(norm(m_film_tail.group(1))) >= 4:
+                    en_cands.append((m_film_tail.group(1).strip(), info["year"]))
+                m_film_head = re.match(r"(?i)^film\s+(.+)$", x)
+                if m_film_head and len(norm(m_film_head.group(1))) >= 4:
+                    en_cands.append((m_film_head.group(1).strip(), info["year"]))
+                # 兼容日剧 SP 电影发布名中的独立 SP 词（如 Galileo SP Forbidden Magic -> Galileo Forbidden Magic）
+                if re.search(r"(?i)(?:^|\s)sp(?:\s|$)", x):
+                    x_nosp = re.sub(r"(?i)\bsp\b", " ", x)
+                    x_nosp = re.sub(r"\s+", " ", x_nosp).strip()
+                    if x_nosp and x_nosp != x and len(norm(x_nosp)) >= 4:
+                        en_cands.append((x_nosp, info["year"]))
+                # 兼容斯拉夫/俄语拉丁转写尾缀差异（BGN/PCGN -yi 与 GOST/ISO -yy 互转，如 Nesokrushimyi <-> Nesokrushimyy）
+                if re.search(r"(?i)[a-z]{4,}(?:yi|yy)\b", x):
+                    x_slav = re.sub(
+                        r"(?i)\b([a-z]{4,})(yi|yy)\b",
+                        lambda m: m.group(1) + ("yy" if m.group(2).lower() == "yi" else "yi"),
+                        x,
+                    )
+                    if x_slav and x_slav.lower() != x.lower():
+                        en_cands.append((x_slav, info["year"]))
+                if info["year"] and re.search(rf"(?i){re.escape(x.split()[-1])}[ ._]+{info['year']}(?!\d)", n):
+                    en_cands.append((f"{x} {info['year']}", None))
         for ax in info.get("alt_en") or []:
             if ax and all(ax != c[0] for c in en_cands):
                 en_cands.append((ax, info["year"]))
@@ -747,6 +797,10 @@ def build_queries(sample_names: list[str]) -> list[tuple[str, str, Optional[int]
             cand_list.append((info["cn"], "zh-CN", info["year"]))
             if info.get("cn_base"):
                 cand_list.append((info["cn_base"], "zh-CN", info["year"]))
+            # 兼容中文系列电影首部带尾部 1（如 请神灯1 -> 补充搜索 请神灯）
+            m_cn1 = re.match(r"^(.+?[\u3400-\u4dbf\u4e00-\u9fff])\s*1$", info["cn"])
+            if m_cn1 and len(norm(m_cn1.group(1))) >= 2:
+                cand_list.append((m_cn1.group(1).strip(), "zh-CN", info["year"]))
         for nat_t, nat_lang in info.get("native") or []:
             cand_list.append((nat_t, nat_lang, info["year"]))
         cand_list.extend((x, "en-US", y) for x, y in en_cands)
@@ -1191,13 +1245,17 @@ def detect_platform_hints(text: str) -> dict[str, Any]:
         is_asian_vod = True
         is_strict_zh = True
         label = label or "港区平台"
-    elif re.search(r"(?<![a-z0-9])(friday|myvideo|kktv|linetv|hami|catchplay|litv|gtv|settv|ftv|ttv|ctv|pts|gagaoolala)(?![a-z0-9])", low):
+    elif re.search(r"(?<![a-z0-9])(friday|myvideo|kktv|linetv|hami|catchplay|litv|gtv|settv|ftv|ttv|ctv|pts|gagaoolala|giloo)(?![a-z0-9])", low):
         langs.update({"zh", "cn", "ko", "ja", "th"})
         countries.update({"TW", "CN", "HK", "KR", "JP", "TH"})
         is_asian_vod = True
         if re.search(r"(?<![a-z0-9])(litv|settv|ftv|ttv|ctv|pts)(?![a-z0-9])", low):
             is_strict_zh = True
         label = label or "台区平台"
+    elif re.search(r"(?<![a-z0-9])(brtb|britbox|bbc|itv|ch4)(?![a-z0-9])", low):
+        langs.add("en")
+        countries.add("GB")
+        label = label or "英区平台"
     elif re.search(r"(?<![a-z0-9])(iqiyi|iqy|youku|yk|mgtv|tencent|tx|wetv|bili|bilibili|cctv|mango|sohu|migu|viu)(?![a-z0-9])", low):
         langs.update({"zh", "cn", "ko", "ja", "th"})
         countries.update({"CN", "TW", "HK", "KR", "JP", "TH"})

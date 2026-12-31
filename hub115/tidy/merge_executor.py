@@ -1233,19 +1233,25 @@ def apply_saved_merge_plan(
                     "ep_num": mv.get("ep_num"),
                     "quality_dir": mv.get("qdir") or "",
                 })
-            if not moved_vids_in_item:
+            if not moved_vids_in_item or int(it.get("tmdb_id") or 0) <= 0:
                 continue
             mk = str(it.get("media_kind") or "movie")
             mtype = "tv" if mk == "tv" else "movie"
             folder_nm = str(it.get("folder_name") or "")
             yr_m = _YEAR_IN_FOLDER_RE.search(folder_nm)
             yr_val = int(yr_m.group(1)) if yr_m else None
+            clean_title_best = re.sub(
+                r"(?i)\s*(?:\{\s*(?:tmdb|imdb|tvdb|douban)(?:id)?\s*[-=:]\s*[a-z0-9]+\s*\}|\[\s*(?:iso|bdmv)\s*\])",
+                "",
+                folder_nm,
+            ).strip()
+            clean_title_best = re.sub(r"\s*[\(（]\s*(?:19|20)\d{2}\s*[\)）]\s*$", "", clean_title_best).strip()
             unit_payload = {
                 "sink_meta": {
                     "media_type": mtype,
                     "tmdb_id": int(it["tmdb_id"]),
                     "folder_name": folder_nm,
-                    "title_best": folder_nm.split(" (", 1)[0].strip() or folder_nm,
+                    "title_best": clean_title_best or folder_nm,
                     "year": yr_val,
                     "is_concert": (mk == "concert"),
                     "series_category": str(it.get("series_cat") or ""),

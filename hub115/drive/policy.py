@@ -487,19 +487,18 @@ class DirCachePolicyStore:
         except Exception as exc:
             self._log(f"[hub115-cache] 磁盘快照索引预热异常（忽略）: {exc}")
 
-    def find_disk_root(self, provider: str, cid: str) -> Optional[dict[str, Any]]:
+    def find_disk_roots(self, provider: str, cid: str) -> list[dict[str, Any]]:
         """
-        通过持久化轻量索引定位包含 cid 的磁盘子树快照根（0 解压、不依赖内存注册表，冷启动直接进孙目录也能命中）：
-          - 多个根同时包含该 cid 时，优先范围最大（最上层父树），其次 saved_at 最新；
-          - 返回 {root_cid, root_path, saved_at, folder_count, dirty, rev}，未命中返回 None。
+        通过持久化轻量索引定位所有包含 cid 的磁盘子树快照根（0 解压、不依赖内存注册表）：
+          - 按范围从大到小（外层父树优先）、同规模按 saved_at 从新到旧排序；
+          - 写前装载必须遍历全部命中根，防止临时父树在内存遮蔽或嵌套磁盘快照漏更新。
         """
         p = str(provider or "").strip()
         c = str(cid or "").strip()
         if not p or not c or c == "0":
-            return None
+            return []
         self._ensure_index_loaded(upgrade=True)
-        best: Optional[dict[str, Any]] = None
-        best_key: tuple[int, float] = (-1, -1.0)
+        hits: list[tuple[tuple[int, float], dict[str, Any]]] = []
         with self._idx_lock:
             for (prov, _fid), rec in self._idx.items():
                 if prov != p or rec.get("kind") != "tree":
@@ -508,19 +507,30 @@ class DirCachePolicyStore:
                 if c not in fids:
                     continue
                 k = (len(fids), float(rec.get("saved_at") or 0.0))
-                if k > best_key:
-                    best_key = k
-                    best = rec
-            if best is None:
-                return None
-            return {
-                "root_cid": str(best.get("root_cid") or best.get("folder_id") or ""),
-                "root_path": [dict(n) for n in (best.get("root_path") or [])],
-                "saved_at": float(best.get("saved_at") or 0.0),
-                "folder_count": len(best.get("folder_ids") or ()),
-                "dirty": bool(best.get("dirty")),
-                "rev": int(best.get("rev") or 0),
-            }
+                hits.append(
+                    (
+                        k,
+                        {
+                            "root_cid": str(rec.get("root_cid") or rec.get("folder_id") or ""),
+                            "root_path": [dict(n) for n in (rec.get("root_path") or [])],
+                            "saved_at": float(rec.get("saved_at") or 0.0),
+                            "folder_count": len(fids),
+                            "dirty": bool(rec.get("dirty")),
+                            "rev": int(rec.get("rev") or 0),
+                        },
+                    )
+                )
+        hits.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _k, item in hits]
+
+    def find_disk_root(self, provider: str, cid: str) -> Optional[dict[str, Any]]:
+        """
+        通过持久化轻量索引定位包含 cid 的磁盘子树快照根（0 解压、不依赖内存注册表，冷启动直接进孙目录也能命中）：
+          - 多个根同时包含该 cid 时，优先范围最大（最上层父树），其次 saved_at 最新；
+          - 返回 {root_cid, root_path, saved_at, folder_count, dirty, rev}，未命中返回 None。
+        """
+        roots = self.find_disk_roots(provider, cid)
+        return roots[0] if roots else None
 
     def list_disk_roots(self, provider: str) -> list[str]:
         """返回某云盘全部磁盘子树快照根（来自轻量索引，0 解压）。"""
