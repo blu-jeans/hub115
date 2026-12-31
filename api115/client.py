@@ -2170,6 +2170,57 @@ class P115ApiClient:
             self._call_recycle_open_retry("recycle_clear_open", lambda c: c.recycle_clear_open)
         return {"cleared": True}
 
+    def deleted_list(self, offset: int = 0, limit: int = 50, *, cid: str = "0", suffix: str = "") -> dict[str, Any]:
+        """
+        分页列出已彻底删除的文件（Cookie 端只读），按时间倒序。
+        cid 为删除前所在的目录（含子目录），"0" 为全部；suffix 按扩展名过滤。115 不支持对这批记录按名称搜索。
+        """
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), DEFAULT_FILES_PAGE_SIZE))
+        query: dict[str, Any] = {"aid": 120, "cid": str(cid or "0"), "show_dir": 0, "offset": off, "limit": lim, "o": "user_ptime", "asc": 0}
+        if suffix:
+            query["suffix"] = str(suffix).lstrip(".")
+        resp = self._call_cookie("fs_files_deleted", lambda c: c.fs_files, query, idempotent=True)
+        if str(resp.get("aid")) != "120" or str(resp.get("cid")) != query["cid"]:
+            raise BatchError(f"115 未按请求返回已删除记录（aid={resp.get('aid')} cid={resp.get('cid')}），目录 cid={query['cid']} 可能不存在")
+        items = [
+            {
+                "id": str(it.get("fid") or ""),
+                "name": str(it.get("n") or ""),
+                "size": parse_int_safe(it.get("s"), 0),
+                "sha1": str(it.get("sha") or "").upper(),
+                "pickcode": str(it.get("pc") or ""),
+                "cid": str(it.get("cid") or ""),
+            }
+            for it in resp.get("data") or []
+        ]
+        return {"items": items, "total": parse_int_safe(resp.get("count"), 0), "offset": off, "limit": lim}
+
+    def get_desktop_download_url(self, pickcode: str) -> P115URL:
+        """经桌面端接口取直链；回收站与已彻底删除的文件也可用。"""
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise ValueError("get_desktop_download_url 需要非空 pickcode")
+        return self._call_cookie("download_url_desktop", lambda c: c.download_url_desktop, pc, idempotent=True)["data"]
+
+    def restore_deleted(self, pickcode: str, *, pid: int | str, name: str = "") -> dict[str, Any]:
+        """
+        把回收站或已彻底删除的文件秒传回网盘目录 pid：按取链返回的 sha1/size 初始化上传，
+        二次校验区间从直链 Range 读取，不下载整个文件、不改动原记录。
+        115 已不保存该内容时抛 BatchError，网盘不会新增任何文件。
+        """
+        url = self.get_desktop_download_url(pickcode)
+        res = self.rapid_upload(
+            filename=name or url.name,
+            sha1=url.sha1,
+            filesize=url.size,
+            pid=pid,
+            read_range_fn=lambda sign_check: download_range_bytes(str(url), sign_check, headers=url.headers),
+        )
+        if not res.get("reuse"):
+            raise BatchError(f"秒传未命中（status={res.get('status')} {res.get('statusmsg') or ''}），未写入任何文件")
+        return {"file_id": res["file_id"], "pickcode": res["pickcode"], "name": name or url.name, "size": url.size, "sha1": url.sha1}
+
     # ---------------------------------------------------------------- 6. 下载直链 / 小文件读取 / 扩展通用能力（直连底座）
 
     def get_download_url(

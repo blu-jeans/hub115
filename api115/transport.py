@@ -33,7 +33,7 @@ import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from .cipher import ecdh_aes_decrypt, ecdh_encode_token, make_upload_payload, rsa_decrypt, rsa_encrypt
+from .cipher import ecdh_aes_decrypt, ecdh_aes_encrypt, ecdh_encode_token, make_upload_payload, rsa_decrypt, rsa_encrypt
 from .errors import BatchError, HttpApiError
 from .pickcode import get_stable_point, to_id, to_pickcode
 from .recycle import RB_MAX_LIMIT, TID_JOINED_RE, validate_tids
@@ -1996,6 +1996,47 @@ class NativeCookieClient:
             resp["data"] = json.loads(rsa_decrypt(resp["data"]).decode("utf-8"))
         resp["headers"] = {"user-agent": ua}
         return resp
+
+    def download_url_desktop(self, pickcode: str) -> P115URL:
+        """
+        POST https://proapi.115.com/os_windows/ufile/downurl（桌面端取链，ECDH + M115 RSA 双层加密）。
+        实测回收站与已彻底删除（aid=120）的文件同样返回直链，且不受 200MB 限制；
+        返回的 P115URL 附带 name / size / sha1。
+        """
+        ua = DEFAULT_HEADERS["User-Agent"]
+        inner = rsa_encrypt(json.dumps({"pickcode": str(pickcode), "user_id": self.user_id}, separators=(",", ":")).encode("utf-8"))
+        body = ecdh_aes_encrypt(urllib.parse.urlencode({"data": inner.decode("ascii")}).encode("ascii") + b"&")
+        url = _build_url(OPEN_BASE_URL, "/os_windows/ufile/downurl")
+        headers = {"User-Agent": ua, "Content-Type": "application/x-www-form-urlencoded", "Cookie": self.cookies_str}
+        _status, raw, _hdrs = _http_bytes(
+            url,
+            method="POST",
+            params={"k_ec": ecdh_encode_token(int(time.time())).decode("ascii")},
+            data=body,
+            headers=headers,
+            timeout=self.timeout,
+        )
+        if not raw.startswith(b'{"'):
+            raw = ecdh_aes_decrypt(raw)
+        resp = _parse_json_bytes(raw, status_code=200, url=url)
+        _check_resp_ok(resp, "download_url_desktop")
+        data = resp.get("data")
+        if isinstance(data, str) and data:
+            data = json.loads(rsa_decrypt(data).decode("utf-8"))
+        for fid, info in (data.items() if isinstance(data, Mapping) else ()):
+            url_obj = info.get("url") if isinstance(info, Mapping) else None
+            url_str = str(url_obj.get("url") or "") if isinstance(url_obj, Mapping) else ""
+            if url_str:
+                return P115URL(
+                    url_str,
+                    id=int(fid) if str(fid).isdigit() else 0,
+                    pickcode=str(info.get("pick_code") or pickcode),
+                    name=str(info.get("file_name") or ""),
+                    size=int(info.get("file_size") or 0),
+                    sha1=str(info.get("sha1") or ""),
+                    headers={"user-agent": ua},
+                )
+        raise FileNotFoundError(f"未找到 pickcode={pickcode!r} 对应的下载直链")
 
     def download_url_web(
         self,

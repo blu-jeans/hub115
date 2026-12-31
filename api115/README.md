@@ -207,6 +207,22 @@ print("P3 post_renames:", sched.post_renames)
 
 ---
 
+## 已彻底删除文件的查询与找回
+
+115 会保留彻底删除（含清空回收站）文件的记录与内容。`ls`、`url` 只读；`restore` 按 SHA-1 秒传在指定目录**新建**一个文件，不改动原记录。
+
+```bash
+python3 -m api115 deleted ls --suffix mkv --limit 20      # 按时间倒序；--dir 限定删除前所在目录
+python3 -m api115 deleted url <pickcode>                  # 直链 + 请求头
+python3 -m api115 deleted restore <pickcode> --to /找回    # 秒传找回
+```
+
+- 走 Cookie 接口，纯 Cookie 模式可用；取链用桌面端 `os_windows/ufile/downurl`，实测 10 GB 级文件同样可取。
+- 115 不支持按名称搜索这批记录，需按目录/扩展名翻页后自行过滤。
+- 内容在服务端保留多久没有公开承诺；取不到时 `restore` 报错且不写入任何文件。
+
+---
+
 ## 内置 CLI 速查
 
 ```bash
@@ -253,6 +269,9 @@ python3 -m api115 undo tidy_reports/ops_115_20261210_180000.jsonl
 | `get_user_info()` | 查询账号空间与会员信息 | OpenAPI `user_info_open` |
 | `get_download_url(pickcode, user_agent=None)` | 获取 302 下载直链及必需请求头 | OpenAPI `download_url_open`（回退 Cookie M115 RSA） |
 | `read_small_file(pickcode, max_bytes=65536)` | Range GET 读取小文件（如 NFO/字幕） | OpenAPI `download_url_open` |
+| `deleted_list(offset, limit, cid="0", suffix="")` | 列出已彻底删除的文件 | **Cookie `fs_files` (aid=120)** |
+| `get_desktop_download_url(pickcode)` | 回收站/已彻底删除文件的直链 | **Cookie `os_windows/ufile/downurl`** |
+| `restore_deleted(pickcode, pid=...)` | 秒传找回到指定目录 | **Cookie 秒传** |
 
 ---
 
