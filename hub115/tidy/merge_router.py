@@ -657,17 +657,23 @@ def _auto_derive_emby_routes(enabled_infos: list[dict[str, Any]]) -> dict[str, A
     movie_maps = [x for x in enabled_infos if x["group"] == "movies"]
     series_maps = [x for x in enabled_infos if x["group"] == "series"]
 
-    # 电影：优先挑名称/路径含 new / incoming / in 的映射作为写入目标，全部 movies 映射参与比对洗删
+    # 电影：优先挑名称/路径含 new / incoming / in 的映射作为写入目标（默认避开 tmdbnot/douban 专用映射）
+    def _is_douban_only_map(m: Mapping[str, Any]) -> bool:
+        nm_l = str(m.get("name") or "").lower()
+        cl_l = str(m.get("cloud") or "").rstrip("/").lower()
+        return any(tok in nm_l or tok in cl_l for tok in ("tmdbnot", "no_tmdb", "notmdb", "douban"))
+
+    primary_movie_maps = [m for m in movie_maps if not _is_douban_only_map(m)] or movie_maps
     movie_target = ""
-    for m in movie_maps:
+    for m in primary_movie_maps:
         nm_l = m["name"].lower()
         cl_l = str(m["cloud"] or "").lower()
         if any(tok in nm_l or cl_l.endswith("/" + tok) for tok in ("new", "incoming", "movies_new", "movie_new")):
             movie_target = m["name"]
             break
-    if not movie_target and movie_maps:
-        movie_target = movie_maps[0]["name"]
-    movie_compare = [m["name"] for m in movie_maps]
+    if not movie_target and primary_movie_maps:
+        movie_target = primary_movie_maps[0]["name"]
+    movie_compare = [m["name"] for m in primary_movie_maps]
     if movie_target and movie_target in movie_compare:
         movie_compare = [movie_target] + [x for x in movie_compare if x != movie_target]
 
@@ -807,15 +813,18 @@ def resolve_effective_merge_config(
     custom_cid = str(ov.get("custom_folder_cid") if "custom_folder_cid" in ov else mg.custom_folder_cid or "").strip()
     custom_path = str(ov.get("custom_folder_path") if "custom_folder_path" in ov else mg.custom_folder_path or "").strip()
 
-    # 解析无 TMDB（{douban-ID} + NFO）电影独立目标：支持填 Emby 映射名或 115 云端路径；
-    # 若填的路径已对应某个启用 Emby 映射，自动升级绑定为该映射（享受实时 STRM + Emby 局部刷新）
-    raw_db_tgt = str(
-        ov.get("douban_movie_target")
-        if "douban_movie_target" in ov
-        else (mg.douban_movie_target or auto.get("douban_movie_target") or "")
-    ).strip()
+    # 解析无 TMDB（{douban-ID} + NFO）电影独立目标：支持填已启用的 Emby 映射名或以 `/` 开头的 115 云端路径/正整数 CID；
+    # 若填的路径已对应某个启用 Emby 映射，自动升级绑定为该映射；若命中已停用映射或非路径/非 CID 的无效名称，明确标记而不静默建错目录。
+    if "douban_movie_target" in ov:
+        raw_db_tgt = str(ov.get("douban_movie_target") or "").strip()
+    elif mg.configured:
+        raw_db_tgt = str(mg.douban_movie_target or "").strip()
+    else:
+        raw_db_tgt = str(mg.douban_movie_target or auto.get("douban_movie_target") or "").strip()
     douban_movie_target_mapping = ""
     douban_movie_target_cloud = ""
+    douban_movie_target_invalid = ""
+    all_cfg_map_names = {m.name for m in (cfg.mappings or ())}
     if raw_db_tgt:
         if raw_db_tgt in enabled_names:
             douban_movie_target_mapping = raw_db_tgt
@@ -827,7 +836,20 @@ def resolve_effective_merge_config(
                     douban_movie_target_mapping = info["name"]
                     break
             if not douban_movie_target_mapping:
-                douban_movie_target_cloud = norm_raw if raw_db_tgt.startswith("/") else raw_db_tgt
+                if raw_db_tgt.startswith("/"):
+                    if norm_raw == "/":
+                        douban_movie_target_invalid = "无 TMDB 电影独立目标不能为网盘根目录 /"
+                    else:
+                        douban_movie_target_cloud = norm_raw
+                elif raw_db_tgt.isdigit():
+                    if raw_db_tgt == "0":
+                        douban_movie_target_invalid = "无 TMDB 电影独立目标不能为根目录 CID 0"
+                    else:
+                        douban_movie_target_cloud = raw_db_tgt
+                elif raw_db_tgt in all_cfg_map_names:
+                    douban_movie_target_invalid = f"无 TMDB 电影独立目标映射「{raw_db_tgt}」已停用，请先启用或改填有效路径"
+                else:
+                    douban_movie_target_invalid = f"无 TMDB 电影独立目标「{raw_db_tgt}」既不是已启用映射名，也不是以 / 开头的 115 路径或目录 CID"
 
     coexist_policy = str(ov.get("coexist_policy") or mg.coexist_policy or "target").strip().lower()
     if coexist_policy not in ("target", "existing"):
@@ -852,6 +874,7 @@ def resolve_effective_merge_config(
         "douban_movie_target": raw_db_tgt,
         "douban_movie_target_mapping": douban_movie_target_mapping,
         "douban_movie_target_cloud": douban_movie_target_cloud,
+        "douban_movie_target_invalid": douban_movie_target_invalid,
         "concert_target_mapping": concert_target,
         "concert_compare_mappings": concert_compare,
         "series_target_mappings": series_targets,
@@ -967,6 +990,28 @@ def inspect_merge_scope(
                 m_cloud = "/" + raw_cloud_s.strip("/")
                 if m_cloud != "/" and (m_cloud == scan_path or m_cloud.startswith(scan_path.rstrip("/") + "/")):
                     blockers.append(f"源目录是 Emby 映射「{mname}」({m_cloud}) 的上级目录，禁止合并")
+
+        # 无 TMDB（豆瓣 NFO）独立云端目标的合法性与防环校验
+        db_inv = str(eff_cfg.get("douban_movie_target_invalid") or "").strip()
+        if db_inv:
+            warnings.append(db_inv)
+        db_cloud_chk = str(eff_cfg.get("douban_movie_target_cloud") or "").strip()
+        if db_cloud_chk:
+            if db_cloud_chk.isdigit():
+                if db_cloud_chk == "0":
+                    blockers.append("无 TMDB 电影独立目录不能为根目录 CID 0")
+                elif db_cloud_chk == cid or db_cloud_chk in scan_anc_cids:
+                    blockers.append("无 TMDB 电影独立目录与源目录相同或为源目录祖先，禁止合并")
+            else:
+                db_norm = "/" + db_cloud_chk.strip("/")
+                if db_norm == "/":
+                    blockers.append("无 TMDB 电影独立目录不能为网盘根目录 /")
+                elif scan_path.startswith("/") and (
+                    db_norm.lower() == scan_path.lower()
+                    or db_norm.lower().startswith(scan_path.rstrip("/").lower() + "/")
+                    or scan_path.lower().startswith(db_norm.rstrip("/").lower() + "/")
+                ):
+                    blockers.append(f"无 TMDB 电影独立目录 ({db_norm}) 与源目录 ({scan_path}) 存在相同或父子包含关系，禁止合并")
 
         # 检查受涉及映射是否有本地基线索引
         no_base = [

@@ -47,6 +47,7 @@ from .engine.metadb_schema_v2 import (
 )
 from .engine.textnorm import db_norm_key
 from .guards import TidyError
+from .net import mask_url_secrets
 from .settings import (
     get_tidy_paths,
     is_safe_managed_filename,
@@ -65,10 +66,11 @@ _UPD_CACHE_TTL_SEC = 6 * 3600
 _UPD_FAIL_COOLDOWN_SEC = 60.0
 _UPD_MAX_MANIFEST_BYTES = 512 * 1024
 _UPD_LOCK = threading.Lock()
+_UPD_STATE_LOCK = threading.Lock()
 _UPD_MEM_CACHE: dict[str, dict[str, Any]] = {}
 _UPD_LAST_ERR: dict[str, str] = {}
 _UPD_FAIL_AT: dict[str, float] = {}
-_UPD_GEN = 0
+_UPD_GEN: dict[str, int] = {}
 _RE_ISO_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
@@ -533,30 +535,42 @@ def migrate_external_local_overlay_if_needed(
     except OSError:
         pass
 
+    def _local_overlay_total_records(db_file: Path) -> int:
+        conn_c, _ = open_sqlite_ro_safe(db_file)
+        with contextlib.closing(conn_c):
+            tbls = {str(r[0]) for r in conn_c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            total = 0
+            for t_nm in ("local_overrides", "local_fingerprint", "local_release_aliases", "local_layout_overrides"):
+                if t_nm in tbls:
+                    total += int(conn_c.execute(f"SELECT COUNT(*) FROM {t_nm}").fetchone()[0])
+            return total
+
     try:
         src_info = _verify_single_sqlite(src_local, run_quick_check=False, require_no_triggers=False)
+        src_total = _local_overlay_total_records(src_local)
     except Exception:
         return res
     src_c = src_info.get("counts") or {}
-    src_total = int(src_c.get("local_overrides") or 0) + int(src_c.get("local_sha1") or 0) + int(src_c.get("live_aliases") or 0)
     if src_total <= 0:
         res["skipped_reason"] = "external_local_empty"
         return res
 
     if dst_local.is_file():
         try:
-            dst_info = _verify_single_sqlite(dst_local, run_quick_check=False, require_no_triggers=False)
-            dst_c = dst_info.get("counts") or {}
-            dst_total = int(dst_c.get("local_overrides") or 0) + int(dst_c.get("local_sha1") or 0) + int(dst_c.get("live_aliases") or 0)
-            if dst_total > 0:
-                res["skipped_reason"] = "managed_local_nonempty"
-                log(
-                    f"[本机叠加层保护] 托管目录已有 {dst_total:,} 条本机沉淀，已保留现有托管层未覆盖；"
-                    f"原目录 {src_local} 亦完整保留"
-                )
-                return res
-        except Exception:
-            pass
+            _verify_single_sqlite(dst_local, run_quick_check=False, require_no_triggers=False)
+            dst_total = _local_overlay_total_records(dst_local)
+        except Exception as exc:
+            # Fail-closed：无法安全验证现有托管层时绝不覆盖，避免误毁已有本机沉淀
+            res["skipped_reason"] = f"managed_local_unverified:{exc}"
+            log(f"[本机叠加层保护] 无法校验现有托管层 {dst_local}（{exc}），已跳过覆盖以保护本机沉淀；原目录文件亦完整保留")
+            return res
+        if dst_total > 0:
+            res["skipped_reason"] = "managed_local_nonempty"
+            log(
+                f"[本机叠加层保护] 托管目录已有 {dst_total:,} 条本机沉淀，已保留现有托管层未覆盖；"
+                f"原目录 {src_local} 亦完整保留"
+            )
+            return res
 
     tmp_dst = dst_local.with_suffix(".sqlite.migrate.tmp")
     try:
@@ -572,6 +586,13 @@ def migrate_external_local_overlay_if_needed(
         finally:
             src_conn.close()
         _verify_single_sqlite(tmp_dst, run_quick_check=False, require_no_triggers=True)
+        for suf in ("-wal", "-shm", "-journal"):
+            side_p = Path(str(dst_local) + suf)
+            if side_p.exists():
+                try:
+                    side_p.unlink()
+                except OSError:
+                    pass
         os.replace(tmp_dst, dst_local)
         ensure_local_overlay_file(dst_local)
         res["migrated"] = True
@@ -1242,14 +1263,8 @@ def _release_page_url_for(manifest_url: str, manifest_data: dict[str, Any]) -> s
 
 
 def _candidate_update_proxies(cfg: HubConfig) -> list[str]:
-    out: list[str] = []
     tidy_px = str(getattr(cfg.tidy, "proxy", "") or "").strip()
-    sys_px = str(getattr(cfg.proxy, "proxy_url", "") or "").strip()
-    order = [tidy_px, "", sys_px] if tidy_px else ["", sys_px]
-    for item in order:
-        if item not in out:
-            out.append(item)
-    return out
+    return [tidy_px, ""] if tidy_px else [""]
 
 
 def _read_json_via_importer(
@@ -1262,6 +1277,7 @@ def _read_json_via_importer(
 ) -> tuple[Any, str]:
     from .importer import _open_import_response
 
+    deadline = time.monotonic() + max(timeout * 2.0, 20.0)
     conn, resp, final_url = _open_import_response(
         url,
         allow_private=allow_private,
@@ -1272,6 +1288,8 @@ def _read_json_via_importer(
     try:
         buf = bytearray()
         while True:
+            if time.monotonic() > deadline:
+                raise TidyError("读取远端清单响应总耗时超时", status=504)
             chunk = resp.read(32768)
             if not chunk:
                 break
@@ -1391,7 +1409,8 @@ def _update_cache_path(cfg: HubConfig) -> Path:
 
 
 def _load_cached_remote_manifest(cfg: HubConfig, manifest_url: str) -> Optional[dict[str, Any]]:
-    hit = _UPD_MEM_CACHE.get(manifest_url)
+    with _UPD_STATE_LOCK:
+        hit = _UPD_MEM_CACHE.get(manifest_url)
     if hit is not None:
         return hit
     p = _update_cache_path(cfg)
@@ -1401,7 +1420,8 @@ def _load_cached_remote_manifest(cfg: HubConfig, manifest_url: str) -> Optional[
         d = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(d, dict) and str(d.get("_manifest_url") or OFFICIAL_METADB_MANIFEST_URL) == manifest_url:
             if isinstance(d.get("artifacts"), list):
-                _UPD_MEM_CACHE[manifest_url] = d
+                with _UPD_STATE_LOCK:
+                    _UPD_MEM_CACHE[manifest_url] = d
                 return d
     except Exception:
         pass
@@ -1409,7 +1429,8 @@ def _load_cached_remote_manifest(cfg: HubConfig, manifest_url: str) -> Optional[
 
 
 def _save_cached_remote_manifest(cfg: HubConfig, manifest_url: str, data: dict[str, Any]) -> None:
-    _UPD_MEM_CACHE[manifest_url] = data
+    with _UPD_STATE_LOCK:
+        _UPD_MEM_CACHE[manifest_url] = data
     try:
         p = _update_cache_path(cfg)
         tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
@@ -1422,6 +1443,9 @@ def _save_cached_remote_manifest(cfg: HubConfig, manifest_url: str, data: dict[s
 def _resolve_artifact_download_url(manifest_url: str, art: dict[str, Any]) -> str:
     explicit = str(art.get("download_url") or art.get("url") or "").strip()
     if explicit.startswith(("http://", "https://")):
+        # 防止 https:// 清单下发降级明文 http:// 下载地址
+        if manifest_url.lower().startswith("https://") and explicit.lower().startswith("http://"):
+            return ""
         return explicit
     fname = str(art.get("file") or "").strip().lstrip("/")
     if not fname:
@@ -1549,41 +1573,47 @@ def check_metadb_update(
       - 6 小时持久化缓存 + 60 秒失败冷却 + 单飞合并
       - 精准识别元数据包 / 指纹包各自版本与 content_sha256，本地比线上更新时绝不误报
     """
-    global _UPD_GEN
     manifest_url = _manifest_url_for(cfg)
     mdb = metadb_status(cfg, force=force)
     cached = _load_cached_remote_manifest(cfg, manifest_url)
-    check_err = _UPD_LAST_ERR.get(manifest_url, "")
+    with _UPD_STATE_LOCK:
+        check_err = _UPD_LAST_ERR.get(manifest_url, "")
+        fail_at = _UPD_FAIL_AT.get(manifest_url)
+        gen = _UPD_GEN.get(manifest_url, 0)
 
     if not local_only:
         need_fetch = force
         if not need_fetch:
             now_s = time.time()
             if cached is None or (now_s - int(cached.get("_checked_at") or 0)) >= _UPD_CACHE_TTL_SEC:
-                fail_at = _UPD_FAIL_AT.get(manifest_url)
                 if fail_at is None or (time.monotonic() - fail_at) >= _UPD_FAIL_COOLDOWN_SEC:
                     need_fetch = True
         if need_fetch:
-            gen = _UPD_GEN
             acquired = _UPD_LOCK.acquire(blocking=force or cached is None)
             if acquired:
                 try:
-                    if _UPD_GEN == gen:
+                    with _UPD_STATE_LOCK:
+                        cur_gen = _UPD_GEN.get(manifest_url, 0)
+                    if cur_gen == gen:
                         try:
                             fresh = _fetch_remote_manifest_json(cfg, manifest_url)
                             _save_cached_remote_manifest(cfg, manifest_url, fresh)
                             cached = fresh
-                            _UPD_LAST_ERR[manifest_url] = ""
-                            _UPD_FAIL_AT.pop(manifest_url, None)
+                            with _UPD_STATE_LOCK:
+                                _UPD_LAST_ERR[manifest_url] = ""
+                                _UPD_FAIL_AT.pop(manifest_url, None)
+                                _UPD_GEN[manifest_url] = cur_gen + 1
                             check_err = ""
                         except Exception as exc:
-                            check_err = str(exc)[:240]
-                            _UPD_LAST_ERR[manifest_url] = check_err
-                            _UPD_FAIL_AT[manifest_url] = time.monotonic()
-                        _UPD_GEN += 1
+                            check_err = mask_url_secrets(str(exc))[:240]
+                            with _UPD_STATE_LOCK:
+                                _UPD_LAST_ERR[manifest_url] = check_err
+                                _UPD_FAIL_AT[manifest_url] = time.monotonic()
+                                _UPD_GEN[manifest_url] = cur_gen + 1
                     else:
                         cached = _load_cached_remote_manifest(cfg, manifest_url)
-                        check_err = _UPD_LAST_ERR.get(manifest_url, "")
+                        with _UPD_STATE_LOCK:
+                            check_err = _UPD_LAST_ERR.get(manifest_url, "")
                 finally:
                     _UPD_LOCK.release()
 

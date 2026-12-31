@@ -2016,13 +2016,26 @@ class NativeCookieClient:
             headers=headers,
             timeout=self.timeout,
         )
+        if not raw or raw.lstrip().startswith(b"<"):
+            raise HttpApiError(
+                f"download_url_desktop 返回空或非 JSON 响应 (HTTP {_status})",
+                status_code=_status,
+                url=url,
+                non_json=True,
+            )
         if not raw.startswith(b'{"'):
-            raw = ecdh_aes_decrypt(raw)
-        resp = _parse_json_bytes(raw, status_code=200, url=url)
+            try:
+                raw = ecdh_aes_decrypt(raw)
+            except Exception as exc:
+                raise BatchError(f"download_url_desktop ECDH 解密失败: {exc}") from exc
+        resp = _parse_json_bytes(raw, status_code=_status, url=url)
         _check_resp_ok(resp, "download_url_desktop")
         data = resp.get("data")
         if isinstance(data, str) and data:
-            data = json.loads(rsa_decrypt(data).decode("utf-8"))
+            try:
+                data = json.loads(rsa_decrypt(data).decode("utf-8"))
+            except Exception as exc:
+                raise BatchError(f"download_url_desktop RSA 解密/解析失败: {exc}") from exc
         for fid, info in (data.items() if isinstance(data, Mapping) else ()):
             url_obj = info.get("url") if isinstance(info, Mapping) else None
             url_str = str(url_obj.get("url") or "") if isinstance(url_obj, Mapping) else ""

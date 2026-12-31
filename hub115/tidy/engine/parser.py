@@ -76,9 +76,10 @@ EDITION_TAIL_RE = re.compile(
     r"friday|vision|stan|mango|hybrid|internal|bbc|itv|pal|secam|dvd)"
     r"(?=\s*(?:$|(?:19|20)\d{2}\b|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|brrip|remux|hdtv|hdrip|sdtv|pdtv|tvrip|dvd|"
     r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3|proper|repack|internal))|"
-    r"(?:proper|criterion(?:[ ._-]+collection)?|peacock|paramount|web)"
-    r"(?=\s*(?:$|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|brrip|remux|hdtv|hdrip|sdtv|pdtv|tvrip|dvd|"
-    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3|proper|repack|internal|extended|unrated|uncut|remastered|hybrid|open[ ._-]?matte))"
+    r"(?:proper|criterion(?:[ ._-]+collection)?|peacock|paramount)"
+    r"(?=\s+(?:s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|brrip|remux|hdtv|hdrip|sdtv|pdtv|tvrip|dvd|"
+    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3|proper|repack|internal|extended|unrated|uncut|remastered|hybrid|open[ ._-]?matte))|"
+    r"(?-i:WEB)(?=\s+(?:s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|h\.?26[45]|x26[45]|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac))"
     r")(?![a-z0-9])"
 )
 

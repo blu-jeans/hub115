@@ -1558,13 +1558,20 @@ class DriveService(RecycleMixin):
         if items is None:
             raise DriveNotFoundError()
         items = items[: max(1, int(cap or 5000))]
-        tree = self._find_tree_or_disk(cid_s) if cid_s != "0" else None
-        if tree is not None:
-            res = self.subtree_cache.reconcile(tree.root_cid, {cid_s: items}) or {}
+        trees = []
+        if cid_s != "0":
+            self._ensure_trees_loaded_for([cid_s])
+            trees = self.subtree_cache.find_trees_containing(cid_s)
+        dirty_trees: list[P115SubtreeSnapshot] = []
+        for tr in trees:
+            res = self.subtree_cache.reconcile(tr.root_cid, {cid_s: items}) or {}
             if res.get("changed") or res.get("new_dirs"):
-                self._schedule_persist([tree])
+                dirty_trees.append(tr)
             if res.get("new_dirs"):
-                self._enqueue_reconcile(tree.root_cid, delay=1.0, grafts=res.get("new_dirs") or [], source="live-list")
+                self._enqueue_reconcile(tr.root_cid, delay=1.0, grafts=res.get("new_dirs") or [], source="live-list")
+        if dirty_trees:
+            self._schedule_persist(dirty_trees)
+        tree = trees[0] if trees else None
         self.cache.invalidate_cids([cid_s])
         self.policies.delete_disk_snapshot(self._page_provider, cid_s, reason="live-list")
         path_nodes = (tree.get_ancestors(cid_s) if tree is not None else None) or self.registry.get_dir_path(cid_s)
@@ -3657,10 +3664,14 @@ class DriveService(RecycleMixin):
             msg = str((resp or {}).get("error") or (resp or {}).get("message") or "设置置顶失败") if isinstance(resp, dict) else "设置置顶失败"
             raise DriveError(msg, status=409)
 
-        # 原地修补内存树、对 Emby SQLite 直读目录开启短暂回源，并失效父目录分页缓存与磁盘首页快照
-        t_hit = self.subtree_cache.find_tree(from_s)
-        if t_hit is not None and t_hit.patch_top(fid_list, top=bool(top)):
-            self._schedule_persist([t_hit])
+        # 原地修补全部嵌套内存/磁盘持久树、对 Emby SQLite 直读目录开启短暂回源，并失效父目录分页缓存与磁盘首页快照
+        self._ensure_trees_loaded_for([from_s])
+        patched_trees = [
+            tr for tr in self.subtree_cache.find_trees_containing(from_s)
+            if tr.patch_top(fid_list, top=bool(top))
+        ]
+        if patched_trees:
+            self._schedule_persist(patched_trees)
         self._invalidate_cheap([from_s], [self.registry.get_dir_path(from_s) or []])
         self._mark_live_bypass([from_s], ttl=300.0)
         try:

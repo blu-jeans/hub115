@@ -31,6 +31,7 @@ def undo_115_ops_log(
 
     meta: dict[str, Any] = {}
     created_dirs: list[tuple[str, str]] = []       # (rel_path, cid)
+    written_sidecars: list[dict[str, str]] = []    # write_nfo / write_poster
     deleted_dirs: set[str] = set()                 # rmdir cids
     deleted_files = 0
 
@@ -56,6 +57,13 @@ def undo_115_ops_log(
                 deleted_dirs.add(str(rec["cid"]))
             elif phase == "delete":
                 deleted_files += 1
+            elif phase in ("write_nfo", "write_poster") and rec.get("cid") and rec.get("name"):
+                written_sidecars.append({
+                    "cid": str(rec["cid"]),
+                    "fid": str(rec.get("fid") or ""),
+                    "name": str(rec["name"]),
+                    "sha1": str(rec.get("sha1") or "").strip().upper(),
+                })
             elif phase in ("rename_pre", "move", "rename_post", "compensate") and rec.get("fid"):
                 fid = str(rec["fid"])
                 if fid not in fid_orig:
@@ -258,6 +266,37 @@ def undo_115_ops_log(
         elif st.mode == "TMP_INPLACE" and cur_names.get(st.task.fid) == st.post_name:
             stats["restored"] += 1
             restored_fids.append(st.task.fid)
+
+    # 3.5 清理本轮自动生成的豆瓣 NFO / 海报（核验目录与文件名/SHA-1 一致后移除，确保后续空目录回收干净）
+    if written_sidecars:
+        sidecar_by_cid: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for sc in written_sidecars:
+            sidecar_by_cid[sc["cid"]].append(sc)
+        del_sc_fids: list[str] = []
+        for sc_cid, sc_list in sidecar_by_cid.items():
+            try:
+                ch_list = api_client.list_dir_children(sc_cid, dirs_only=False)
+            except Exception:
+                continue
+            for sc in sc_list:
+                for ch in ch_list:
+                    if ch.get("is_dir"):
+                        continue
+                    cfid = str(ch.get("id") or "")
+                    cname = str(ch.get("name") or "")
+                    csha = str(ch.get("sha1") or "").strip().upper()
+                    if (sc["fid"] and cfid == sc["fid"]) or (
+                        cname.lower() == sc["name"].lower() and (not sc["sha1"] or not csha or csha == sc["sha1"])
+                    ):
+                        if cfid and cfid not in del_sc_fids:
+                            del_sc_fids.append(cfid)
+                            touched_cids.add(sc_cid)
+                        break
+        if del_sc_fids:
+            try:
+                api_client.batch_delete(del_sc_fids)
+            except Exception as exc:
+                log(f"  [警告] 清理本轮生成的 NFO/海报失败: {exc}")
 
     # 4. 清理本轮新建且回滚后确实为空的输出目录（按深度由深到浅逐层核验并删除，保证父目录随子目录清空一并回收）
     if created_dirs:

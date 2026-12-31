@@ -762,15 +762,16 @@
                 };
                 const [lbl, bcls] = stMap[st] || [st, "b-gray"];
                 const crN = Number(ld.create || 0);
+                const rwN = Number(ld.rewrite || 0);
                 const delN = Number(ld.delete || 0);
                 const statsHtml = st === "applied"
                     ? `<div class="td-res-strip">
                         <span>STRM 新增 <b>${crN > 0 ? `+${crN}` : "0"}</b></span>
-                        <span>改写 <b>${ld.rewrite || 0}</b></span>
+                        <span>改写 <b>${rwN}</b></span>
                         <span>删除 <b>${delN > 0 ? `-${delN}` : "0"}</b></span>
-                        ${ld.emby_sent !== undefined ? `<span>Emby 精准刷新 <b>${ld.emby_sent}</b> 条</span>` : ""}
-                        ${ld.deferred_prune ? `<span>延迟清旧壳 <b>${ld.deferred_prune}</b> 个（5m 后静默清理，零全扫）</span>` : ""}
-                        ${ld.life_advanced_id ? `<span>生活事件防洪推进至 <code>#${ld.life_advanced_id}</code></span>` : ""}
+                        ${ld.emby_sent !== undefined ? `<span>Emby 精准刷新 <b>${Number(ld.emby_sent || 0)}</b> 条</span>` : ""}
+                        ${ld.deferred_prune ? `<span>延迟清旧壳 <b>${Number(ld.deferred_prune || 0)}</b> 个（5m 后静默清理，零全扫）</span>` : ""}
+                        ${ld.life_advanced_id ? `<span>生活事件防洪推进至 <code>#${esc(ld.life_advanced_id)}</code></span>` : ""}
                        </div>`
                     : (ld.error ? `<div class="hint" style="color:var(--red);margin-top:4px">${esc(ld.error)}</div>` : "");
                 lkBox.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">

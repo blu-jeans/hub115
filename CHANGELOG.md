@@ -4,6 +4,49 @@
 
 ---
 
+## [v0.12.15] - 2026-12-31
+
+### 核心亮点：合入社区 PR #58 / #59（彻底删除文件查询找回与 SHA-1 全站秒传探测）、离线元数据库（MetaDB v2）自动更新检测与一键无损升级、纯豆瓣影片 `{douban-ID}` + 标准 Emby NFO/海报自动生成与独立入库路由、MediaInfo 辅助精准刮削、云盘缓存同步根治与经典桌面文件管理器交互升级
+
+### 社区 PR 合入（感谢 @ResidualBlood）
+
+- **已彻底删除文件的查询、取链与秒传找回（PR #58、`api115/{__main__,client,transport,README}.py`、`tests/test_deleted_api115.py`）**：
+  - 新增 `python3 -m api115 deleted ls|url|restore` 子命令及 `deleted_list` / `get_desktop_download_url` / `restore_deleted` / `download_url_desktop` 接口：支持按目录/扩展名只读列出清空回收站后的删除记录（显式传 `record_open_time=0` 保持真只读），经桌面端双层加密通道取链（大文件可用）并按 SHA-1 + 区间 Range 校验无损秒传找回到指定目录，不改动原记录。
+- **SHA-1 + 大小全站秒传探测（不写入网盘）（PR #59、`api115/{__main__,client,README}.py`、`tests/test_sha1_probe_api115.py`）**：
+  - 新增 `python3 -m api115 probe <SHA1:SIZE> [...] [--json]` 与 `P115ApiClient.probe_sha1(sha1, size)`：仅发送第一轮秒传探测（严格拒绝 `< 1 MiB` 防服务端直接落盘），支持判断全站可秒传状态而不向网盘写入任何文件；`_call_cookie` 新增 `risk_retry=False` 参数，探测遇 405/429/频繁提示时首遇即触发风控暂停并立即停止剩余项，不影响常规秒传重试行为。
+
+### 新增功能 (Added)
+
+- **离线元数据库（MetaDB v2）自动更新检测与一键无损升级（`hub115/tidy/{metadb,importer,endpoints,worker,runner}.py`、`hub115/core/config.py`、`hub115/web/{server.py,static/{index.html,app.css,app.js,tidy.js}}`）**：
+  - 新增 `GET /api/tidy/metadb/check-update` 与 `POST /api/tidy/metadb/update-official`：基于官方 `metadb-v2` Release 的 `manifest.json` 零 API 限流检查（6 小时持久化缓存 + 60 秒失败冷却 + 自动降级 GitHub Releases API 读取资产与 SHA-256），分别精准比对核心元数据包与文件指纹包，本地自建库不低于线上版时绝不误报；
+  - 面板全局轻提示：检测到新版公开库时在侧边栏「系统设置」、设置子页签「媒体整理」、左上角版本浮窗及「115 媒体智能整理」弹窗顶部同步呈现更新徽标；设置页支持「一键全部更新（元数据 + 指纹包两阶段原子提交）」或单包更新，自动带 SHA-256 校验与防泄漏审计；
+  - **100% 保护用户本机沉淀**：升级公共包永不触碰 `ctmdb_local.sqlite`（按数据集角色各自保留 1 份历史备份供回退）；自有本地目录切换至托管模式时自动用 `sqlite3.backup()` 无损复制本机叠加层（fail-closed 保护原文件与现有托管层）；历史作业「撤销沉淀」指纹锚定到 `local_fingerprint`，升级公共库后仍可正常撤销；
+  - 代理模式下统一复用隔离代理连接器（`HTTP CONNECT` / `SOCKS5h` 远端域名解析），彻底规避国内本地 DNS 污染（`127.0.0.1` / Fake-IP）误拦，并同步加固非标准 IPv4、NAT64 IPv6 与 HTTPS→HTTP 跨阶段降级 SSRF 防护。
+- **纯豆瓣（TMDB 未收录）影片自动 `{douban-ID}` 归档、标准 Emby NFO/海报生成与独立入库路由（`hub115/tidy/engine/{douban_nfo,resolver,organizer,p115_executor,plan_io}.py`、`hub115/tidy/{merge_router,merge_planner,merge_executor,endpoints}.py`、`api115/{client,undo}.py`、`hub115/web/static/{tidy,merge}.js`）**：
+  - 对 TMDB 未收录但豆瓣精确命中的纯国产/小众电影，自动归入 `电影/<片名> (<年份>) {douban-<ID>}/`，通过 `upload_small_bytes()` 自动生成并上传 Emby/Kodi 标准 `<视频名>.nfo`（含 `<uniqueid type="douban" default="true">`、`<doubanid>`、`<lockdata>true</lockdata>` 与 XML 1.0 非法控制字符清洗）及校验魔数的豆瓣海报 `poster.jpg`（严格 `doubanio.com` 白名单与重定向拦截防 SSRF）；
+  - 二次整理自动保留已有豆瓣 NFO/海报不被 `clean_junk` 误删，云端回滚 `api115/undo.py` 同步清理本轮生成的 NFO/海报后再回收空目录；
+  - 跨库合并入库新增「无 TMDB（豆瓣 NFO）电影独立目标」配置（`tidy.merge.douban_movie_target`），支持绑定独立 Emby 映射或 115 云端路径（预览严格只读零建目录，留待执行期 M0 创建），完整支持 `{douban-ID}` 作品发现、伴随 `.nfo`/海报按层级迁入与旧库整部洗空清理。
+- **刮削引擎准确率与 MediaInfo 辅助大幅增强（`hub115/tidy/engine/{mediainfo_hint,parser,resolver,online_api,tmdb_cache}.py`）**：
+  - 引入 MediaInfo 辅助判别（片长含 25fps PAL 容差、容器标题、IMDb 线索、编码日期与音轨语种），在候选歧义时显著提升定案准确率；
+  - 豆瓣在线检索新增 SQLite 持久化缓存、1.1 秒节流、2 次 403/429 或软封禁错误响应自动熔断（绝不误写 2 天空缓存），优化多语种/斯拉夫语转写（`-yi/-yy`）、日本 `SP`、数字片名（`6.45`/`6/45`）、尾部序号 `1`/`Part 1` 及 `WEB` 大小写边界解析，并强化纯英文查询豆瓣兜底验真杜绝 0 相似度误匹配。
+- **云盘文件面板交互升级（`hub115/web/static/{index.html,app.css,drive.js,dual.js}`）**：
+  - 底部状态栏升级为经典桌面文件管理器风格统计条（实时展示 `📁 已选/总数  📄 已选/总数  已选体积 / 总体积`，展开树/平铺/筛选/多选实时联动且无父子体积重复累计）；
+  - 右侧属性栏交互全面重构：移至第二行工具栏最右侧为独立 `ⓘ 属性栏` 胶囊按钮（快捷键 `I`），参考官方行为**选中条目不再自动弹出属性栏**，仅在手动点击属性按钮、按 `I` 或右键「属性详情」时展开（已展开时切换选中项仍实时跟随刷新）。
+
+### 修复与加固 (Fixed)
+
+- **根治整理/合并/强制刷新后的云盘缓存滞后与嵌套永久子快照不同步（`hub115/drive/{service,subtree,policy}.py`、`hub115/tidy/{runner,engine/p115_executor}.py`、`hub115/web/static/{drive,dual}.js`、`tests/test_nested_subtree_cache_sync.py`）**：
+  - `P0` 建目录链完整记录中间父目录便于 0-API `replay_ops()` 立即补齐新建目录，整理作业结束通过 `urgent=True` 与 `wake_reconcile(delay=0.8)` 立即唤醒对账；
+  - 临时父树与永久磁盘子快照嵌套共存时，全链路（`notify_cloud_changed` / `_force_refresh_in_tree` / `list_children_live` / `set_top`）同步装载修补并防抖落盘；前端阻止脏页/预热中页面污染本地持久缓存，并补齐双栏静默刷新同步。
+- **115 接口 `code=990019` 队列忙容错与 `ensure_dir` 幂等加固（`api115/{client,transport}.py`）**：
+  - 禁用非幂等 `upload_makedirs_open`（遇同名目录派生 `(1)`），`ensure_dir` 统一优先走幂等 Cookie `fs_makedirs_app` 并安全回退逐级 OpenAPI 与 Cookie-only 通道；
+  - `batch_move` / `batch_delete` / 回收站操作增强 `990019` 渐进退避与 Cookie 通道无缝降级（准确透传冲突跳过结果与致命预算/取消异常）；加固桌面端取链遇到空包/HTML 风控页的异常处理。
+- **修复多处边界问题**：修复预览弹窗点击「待复核 / 未匹配」空列表、`merged` 统计显示 `删除 -0`、`merge_planner` 两处 `resolve_path_to_cid` 方法名拼写与内部哨兵名过滤，以及 `tidy.js` 更新任务按钮并发禁用同步。
+
+> **测试与同步**：新增 `tests/test_deleted_api115.py`、`tests/test_sha1_probe_api115.py` 与 `tests/test_nested_subtree_cache_sync.py` 离线回归测试，刮削核心同步更新至 `UPSTREAM.json`，零 SQLite Schema 版本变更（保持 `v10` 向后兼容）。
+
+---
+
 ## [v0.12.14] - 2026-12-30
 
 ### 核心亮点：全链路 4 大性能突破（超大目录与 115→115 镜像同步提速 3 倍+、音视频原生播放直链防拖动 403、外挂字幕/小文件两级强校验自动救活、全链路 Keep-Alive 长连接复用）、原生音乐/音频 STRM 完整支持、多 115 账号体验 100% 统一与任务中心精细化升级

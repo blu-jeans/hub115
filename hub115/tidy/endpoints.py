@@ -322,9 +322,8 @@ def handle_job_detail(app: Any, job_id: int) -> dict[str, Any]:
                 disabled_reasons["undo_wb"] = "已撤销本轮离线库沉淀"
             elif not mdb["ready"] or not mdb["writable"]:
                 disabled_reasons["undo_wb"] = "当前离线库不可写或未启用"
-            elif job.get("metadb_fp") and (mdb.get("local_fingerprint") or mdb.get("fingerprint")) and job["metadb_fp"] not in {
-                str(mdb.get("local_fingerprint") or ""),
-                str(mdb.get("fingerprint") or ""),
+            elif job.get("metadb_fp") and job["metadb_fp"] not in {
+                x for x in (mdb.get("local_fingerprint"), mdb.get("fingerprint")) if x
             }:
                 disabled_reasons["undo_wb"] = "当前生效离线库已切换（指纹与写入时不一致）"
             elif has_active:
@@ -816,6 +815,8 @@ def handle_metadb_import(app: Any, body: dict[str, Any]) -> dict[str, Any]:
     conn = connect(app.cfg.db_path, readonly=False)
     try:
         with transaction(conn):
+            if tidy_job_has_active(conn):
+                raise TidyError("有整理或导入作业正在运行，暂不可发起新的离线库导入", status=409, extra={"code": "metadb_busy"})
             jid = tidy_job_create(
                 conn,
                 kind="metadb_import",
@@ -843,6 +844,8 @@ def handle_metadb_adopt(app: Any, body: dict[str, Any]) -> dict[str, Any]:
     conn = connect(app.cfg.db_path, readonly=False)
     try:
         with transaction(conn):
+            if tidy_job_has_active(conn):
+                raise TidyError("有整理或导入作业正在运行，暂不可识别启用离线库", status=409, extra={"code": "metadb_busy"})
             jid = tidy_job_create(
                 conn,
                 kind="metadb_adopt",
@@ -905,6 +908,8 @@ def handle_metadb_verify(app: Any) -> dict[str, Any]:
     conn = connect(app.cfg.db_path, readonly=False)
     try:
         with transaction(conn):
+            if tidy_job_has_active(conn):
+                raise TidyError("当前有整理或导入作业正在运行", status=409, extra={"code": "metadb_busy"})
             jid = tidy_job_create(conn, kind="metadb_verify", uid=_master_uid(app))
     finally:
         conn.close()
@@ -964,12 +969,17 @@ def handle_metadb_update_official(app: Any, body: dict[str, Any]) -> dict[str, A
         use_proxy = False
 
     items: list[dict[str, str]] = []
+    manifest_is_https = str(upd.get("manifest_url") or "").lower().startswith("https://")
     for r_key in want_roles:
         art = (upd.get("meta") if r_key == "public_meta" else upd.get("fp")) or {}
         dl_url = str(art.get("download_url") or "").strip()
         gz_sha = str(art.get("gz_sha256") or "").strip().lower()
         if not dl_url:
             raise TidyError(f"远端清单缺少 {r_key} 下载地址", status=502)
+        if manifest_is_https and dl_url.lower().startswith("http://") and not app.cfg.tidy.metadb.allow_private_urls:
+            raise TidyError("安全拦截：禁止 HTTPS 清单下发降级明文 HTTP 下载地址", status=403)
+        if gz_sha and (len(gz_sha) != 64 or any(c not in "0123456789abcdef" for c in gz_sha)):
+            raise TidyError(f"远端清单 {r_key} 的 SHA-256 校验值格式非法", status=502)
         validate_import_url(dl_url, allow_private=app.cfg.tidy.metadb.allow_private_urls, resolve_dns=(not use_proxy))
         items.append({
             "role": r_key,
@@ -981,6 +991,8 @@ def handle_metadb_update_official(app: Any, body: dict[str, Any]) -> dict[str, A
     conn = connect(app.cfg.db_path, readonly=False)
     try:
         with transaction(conn):
+            if tidy_job_has_active(conn):
+                raise TidyError("有整理或导入作业正在运行，暂不可发起离线库更新", status=409, extra={"code": "metadb_busy"})
             jid = tidy_job_create(
                 conn,
                 kind="metadb_import",

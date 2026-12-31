@@ -1999,22 +1999,36 @@ class P115ApiClient:
                         raise
                 if stuck_990019 and has_cookie_fb:
                     self._log("[p115-open] fs_move_open 持续返回 990019（115 异步队列忙），自动切换 Cookie 通道完成本批移动")
+                    ck_res: Optional[dict[str, Any]] = None
                     for ck_try in range(3):
                         try:
-                            self.batch_ops.batch_move(
+                            ck_res = self.batch_ops.batch_move(
                                 part,
                                 dst_cid=parse_int_safe(dst_s, 0),
                                 chunk_size=len(part),
                                 dry_run=False,
+                                check_conflict=check_conflict,
+                                verify_dst=False,
                             )
                             last_mv_exc = None
                             break
+                        except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                            raise
                         except Exception as ck_exc:
                             last_mv_exc = ck_exc
                             if ("990019" in str(ck_exc) or "尚未执行完成" in str(ck_exc)) and ck_try < 2:
                                 time.sleep(5.0 * (ck_try + 1))
                                 continue
                             break
+                    if last_mv_exc is None and isinstance(ck_res, Mapping):
+                        part_moved = list(ck_res.get("moved_fids") or [])
+                        part_skipped = list(ck_res.get("skipped_conflicts") or [])
+                        moved_fids.extend(part_moved)
+                        skipped_conflicts.extend(part_skipped)
+                        chunks += 1
+                        if on_chunk_done is not None and part_moved:
+                            on_chunk_done(list(part_moved))
+                        continue
                 if last_mv_exc is not None:
                     if moved_fids or skipped_conflicts:
                         raise PartialBatchError(
@@ -2112,6 +2126,8 @@ class P115ApiClient:
                             self.batch_ops.batch_delete(part, chunk_size=len(part), dry_run=False)
                             last_exc = None
                             break
+                        except (BudgetExceededError, BatchFatalError, CallAbortedError):
+                            raise
                         except Exception as ck_exc:
                             last_exc = ck_exc
                             if ("990019" in str(ck_exc) or "尚未执行完成" in str(ck_exc)) and ck_try < 2:
@@ -2268,12 +2284,15 @@ class P115ApiClient:
         """
         off = max(0, int(offset))
         lim = max(1, min(int(limit), DEFAULT_FILES_PAGE_SIZE))
-        query: dict[str, Any] = {"aid": 120, "cid": str(cid or "0"), "show_dir": 0, "offset": off, "limit": lim, "o": "user_ptime", "asc": 0, "record_open_time": 0}
-        if suffix:
-            query["suffix"] = str(suffix).lstrip(".")
+        cid_s = str(cid or "0").strip() or "0"
+        query: dict[str, Any] = {"aid": 120, "cid": cid_s, "show_dir": 0, "offset": off, "limit": lim, "o": "user_ptime", "asc": 0, "record_open_time": 0}
+        sfx = str(suffix or "").strip().lstrip(".")
+        if sfx:
+            query["suffix"] = sfx
         resp = self._call_cookie("fs_files_deleted", lambda c: c.fs_files, query, idempotent=True)
         if str(resp.get("aid")) != "120" or str(resp.get("cid")) != query["cid"]:
             raise BatchError(f"115 未按请求返回已删除记录（aid={resp.get('aid')} cid={resp.get('cid')}），目录 cid={query['cid']} 可能不存在")
+        raw_rows = resp.get("data")
         items = [
             {
                 "id": str(it.get("fid") or ""),
@@ -2283,7 +2302,8 @@ class P115ApiClient:
                 "pickcode": str(it.get("pc") or ""),
                 "cid": str(it.get("cid") or ""),
             }
-            for it in resp.get("data") or []
+            for it in (raw_rows if isinstance(raw_rows, list) else [])
+            if isinstance(it, Mapping)
         ]
         return {"items": items, "total": parse_int_safe(resp.get("count"), 0), "offset": off, "limit": lim}
 
@@ -2300,17 +2320,24 @@ class P115ApiClient:
         二次校验区间从直链 Range 读取，不下载整个文件、不改动原记录。
         115 已不保存该内容时抛 BatchError，网盘不会新增任何文件。
         """
+        pid_s = str(pid).strip() if pid is not None else ""
+        if not pid_s:
+            raise ValueError("restore_deleted 需要非空目标目录 pid")
+        nm = str(name or "").strip()
+        if nm and ("/" in nm or "\\" in nm):
+            raise ValueError(f"restore_deleted 文件名不能包含路径分隔符: {nm!r}")
         url = self.get_desktop_download_url(pickcode)
+        final_name = nm or url.name
         res = self.rapid_upload(
-            filename=name or url.name,
+            filename=final_name,
             sha1=url.sha1,
             filesize=url.size,
-            pid=pid,
+            pid=pid_s,
             read_range_fn=lambda sign_check: download_range_bytes(str(url), sign_check, headers=url.headers),
         )
         if not res.get("reuse"):
             raise BatchError(f"秒传未命中（status={res.get('status')} {res.get('statusmsg') or ''}），未写入任何文件")
-        return {"file_id": res["file_id"], "pickcode": res["pickcode"], "name": name or url.name, "size": url.size, "sha1": url.sha1}
+        return {"file_id": res["file_id"], "pickcode": res["pickcode"], "name": final_name, "size": url.size, "sha1": url.sha1}
 
     # ---------------------------------------------------------------- 6. 下载直链 / 小文件读取 / 扩展通用能力（直连底座）
 
@@ -2775,13 +2802,16 @@ class P115ApiClient:
         status=7（要求二次区间校验）即命中，status=1 未命中。
         小于 PROBE_MIN_SIZE 时服务端命中会直接建文件（status=2），故拒绝。
         """
+        sha_s = str(sha1 or "").strip().upper()
+        if len(sha_s) != 40 or any(c not in "0123456789ABCDEF" for c in sha_s):
+            raise ValueError(f"probe_sha1 需要 40 位十六进制 SHA-1: {sha1!r}")
         if int(size) < PROBE_MIN_SIZE:
             raise ValueError(f"probe_sha1 仅支持 >= {PROBE_MIN_SIZE} 字节的文件（更小的文件命中时 115 会直接建文件）: {size}")
         res = self._call_cookie(
             "rapid_probe",
             lambda c: c.rapid_upload_round,
             filename="probe",
-            sha1=sha1,
+            sha1=sha_s,
             filesize=int(size),
             idempotent=False,
             risk_retry=False,
@@ -2789,7 +2819,7 @@ class P115ApiClient:
         status = int(res.get("status") or 0)
         if status not in (1, 7):
             raise BatchError(f"秒传探测返回意外状态 status={status} file_id={res.get('file_id') or ''} {res.get('statusmsg') or ''}")
-        return {"sha1": str(sha1).strip().upper(), "size": int(size), "exists": status == 7}
+        return {"sha1": sha_s, "size": int(size), "exists": status == 7}
 
     def rapid_upload(
         self,
@@ -2892,6 +2922,9 @@ class P115ApiClient:
           - 未命中秒传则通过 OSS 单次 put_object_simple + 115 回调一步提交。
         返回 {ok, mode('rapid'|'upload'), fid, pickcode, name, size, sha1}。
         """
+        fname = str(filename or "").strip()
+        if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+            raise ValueError(f"upload_small_bytes 文件名非法: {filename!r}")
         if not data or len(data) > 8 * 1024 * 1024:
             raise ValueError(f"upload_small_bytes 仅支持 1B~8MiB 小文件，当前大小: {len(data)}")
         sha1 = hashlib.sha1(data).hexdigest().upper()
@@ -2899,10 +2932,12 @@ class P115ApiClient:
 
         def _range(spec: str) -> bytes:
             start, end = map(int, str(spec).split("-", 1))
+            if start < 0 or end < start or end >= len(data):
+                raise BatchError(f"115 二次校验区间越界: {spec!r} (size={len(data)})")
             return data[start : end + 1]
 
         init = self.upload_init_full(
-            filename=filename,
+            filename=fname,
             sha1=sha1,
             filesize=len(data),
             pid=pid,
@@ -2915,7 +2950,7 @@ class P115ApiClient:
                 "mode": "rapid",
                 "fid": str(init.get("file_id") or init.get("cid") or ""),
                 "pickcode": str(init.get("pickcode") or ""),
-                "name": filename,
+                "name": fname,
                 "size": len(data),
                 "sha1": sha1,
             }
@@ -2926,8 +2961,9 @@ class P115ApiClient:
         bucket = str(init.get("bucket") or "")
         obj_key = str(init.get("object") or "")
         callback = dict(init.get("callback") or {})
-        if not bucket or not obj_key:
-            raise BatchError("115 小文件上传初始化缺少 bucket/object")
+        cb_body = str(callback.get("callback") or "")
+        if not bucket or not obj_key or not cb_body:
+            raise BatchError("115 小文件上传初始化缺少 bucket/object/callback")
         from .oss import OssMultipartClient
 
         oss = OssMultipartClient(lambda force: self.get_upload_token(force_refresh=force))
@@ -2936,7 +2972,7 @@ class P115ApiClient:
                 bucket,
                 obj_key,
                 data,
-                callback=str(callback.get("callback") or ""),
+                callback=cb_body,
                 callback_var=str(callback.get("callback_var") or ""),
             )
         finally:
@@ -2950,7 +2986,7 @@ class P115ApiClient:
             "mode": "upload",
             "fid": fid,
             "pickcode": pc,
-            "name": filename,
+            "name": fname,
             "size": len(data),
             "sha1": sha1,
         }

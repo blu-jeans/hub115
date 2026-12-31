@@ -298,10 +298,29 @@ def apply_saved_merge_plan(
             _enqueue_fs_dir_if_new(_c, _p, _n, _m)
     # ============================================================ M0: 创建缺失的目标目录
     _check_cancel()
-    # 缓存 (mapping, rel_dir) -> cid
+    # 缓存 (mapping, rel_dir) -> cid；对预览期尚未创建的独立云端目标根（cloud_cid==""）在此执行阶段幂等创建
     dir_cid_cache: dict[tuple[str, str], str] = {}
+    deferred_root_cids_by_path: dict[str, str] = {}
     for mp_k, rinfo in target_roots.items():
-        dir_cid_cache[(mp_k, "")] = str(rinfo["cloud_cid"])
+        rc_s = str(rinfo.get("cloud_cid") or "").strip()
+        rp_s = str(rinfo.get("cloud_path") or "").strip()
+        if not rc_s and rp_s.startswith("/") and rp_s.strip("/"):
+            rc_s = str(api.ensure_dir(rp_s.strip("/"), pid="0"))
+            cloud_ops_count += 1
+            rinfo["cloud_cid"] = rc_s
+            deferred_root_cids_by_path[rp_s] = rc_s
+            _notify_cloud({rc_s})
+            _log(f"  [M0 初始化目标根] 已创建/定位目录 {rp_s} (cid={rc_s})")
+        dir_cid_cache[(mp_k, "")] = rc_s
+        if mp_k == "__douban_cloud__" and rc_s:
+            dir_cid_cache[("", "")] = dir_cid_cache.get(("", "")) or rc_s
+    if deferred_root_cids_by_path:
+        for it in items:
+            for mv in (it.get("move_ops") or []):
+                if not str(mv.get("dst_root_cid") or "").strip():
+                    rp_mv = str(mv.get("dst_root_path") or "").strip()
+                    if rp_mv in deferred_root_cids_by_path:
+                        mv["dst_root_cid"] = deferred_root_cids_by_path[rp_mv]
     for rel_k, cid_v in (plan.get("target_dir_rel_cache") or {}).items():
         if cid_v:
             dir_cid_cache[("", _norm_rel(rel_k))] = str(cid_v)
@@ -899,8 +918,8 @@ def apply_saved_merge_plan(
                         "scope": scope_tag,
                         "mapping": str(x.get("mapping_name") or ""),
                     })
-                    if scope_tag == "old" and mode == "emby" and x.get("mapping_name"):
-                        mp = str(x["mapping_name"])
+                    mp_del = str(x.get("mapping_name") or "")
+                    if scope_tag == "old" and mode == "emby" and mp_del and mp_del != "__douban_cloud__":
                         fs_ops_deletes.append({
                             "fid": fid,
                             "pid": pid,
@@ -908,7 +927,7 @@ def apply_saved_merge_plan(
                             "is_dir": False,
                             "kind": "delete",
                         })
-                        fs_ops_mappings.add(mp)
+                        fs_ops_mappings.add(mp_del)
                         confirm_local_del_count += 1
                 _notify_cloud(b_touch)
             except Exception as exc:
@@ -1000,7 +1019,8 @@ def apply_saved_merge_plan(
                 continue
             seen_op_cids.add(cid_p)
             if cid_p in resume_st["rmdirs"]:
-                if mode == "emby" and pd.get("mapping_name"):
+                mp_pd_r = str(pd.get("mapping_name") or "")
+                if mode == "emby" and mp_pd_r and mp_pd_r != "__douban_cloud__":
                     fs_ops_deletes.append({
                         "fid": cid_p,
                         "pid": str(pd.get("parent_cid") or ""),
@@ -1008,7 +1028,7 @@ def apply_saved_merge_plan(
                         "is_dir": True,
                         "kind": "delete",
                     })
-                    fs_ops_mappings.add(str(pd["mapping_name"]))
+                    fs_ops_mappings.add(mp_pd_r)
                 continue
             old_prune_cands.append(pd)
 
@@ -1040,7 +1060,8 @@ def apply_saved_merge_plan(
                 exec_empty_rm_lines.append(rm_line)
                 _log(f"  {rm_line}")
                 _append_op({"phase": "rmdir", "cid": dcid, "parent_cid": str(pd.get("parent_cid") or ""), "scope": "old"})
-                if mode == "emby" and pd.get("mapping_name"):
+                mp_pd = str(pd.get("mapping_name") or "")
+                if mode == "emby" and mp_pd and mp_pd != "__douban_cloud__":
                     fs_ops_deletes.append({
                         "fid": dcid,
                         "pid": str(pd.get("parent_cid") or ""),
@@ -1048,7 +1069,7 @@ def apply_saved_merge_plan(
                         "is_dir": True,
                         "kind": "delete",
                     })
-                    fs_ops_mappings.add(str(pd["mapping_name"]))
+                    fs_ops_mappings.add(mp_pd)
                 _notify_cloud({dcid, str(pd.get("parent_cid") or "")})
             except FileNotFoundError:
                 pass

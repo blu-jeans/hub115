@@ -468,10 +468,18 @@ class DoubanClient:
                         print(f"[警告] 豆瓣搜索触发限频/需登录 (HTTP {r.status_code})，本轮暂停豆瓣在线复核以避免持续空打。")
                 return []
             if r.status_code == 200:
+                jd = r.json()
+                if not isinstance(jd, dict) or jd.get("code") or not isinstance(jd.get("subjects"), dict):
+                    with self._lock:
+                        self._consec_block += 1
+                        if self._consec_block >= 2 and not self.rate_limited:
+                            self.rate_limited = True
+                            print(f"[警告] 豆瓣搜索返回风控/异常响应 (code={jd.get('code') if isinstance(jd, dict) else '?'})，本轮暂停豆瓣在线复核。")
+                    return []
                 ok_cache = True
                 with self._lock:
                     self._consec_block = 0
-                raw_items = ((r.json() or {}).get("subjects") or {}).get("items") or []
+                raw_items = jd["subjects"].get("items") or []
                 for it in raw_items:
                     tt = it.get("target_type")
                     if tt not in ("tv", "movie"):

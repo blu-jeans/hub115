@@ -1059,18 +1059,36 @@ class P115Executor:
                         res_obj.nfo_meta if (res_obj is not None and hasattr(res_obj, "nfo_meta")) else None
                     )
                     if nfo_meta and hasattr(self.api, "upload_small_bytes"):
-                        lead_v = next((st for st in v_tasks if st.task.act == "move" and st.task.dst_rel_dir), None)
-                        dst_cid_nfo = dst_rel_to_cid.get(lead_v.task.dst_rel_dir) if lead_v is not None else ""
+                        lead_v = next((st for st in v_tasks if st.task.act == "move"), None)
+                        dst_cid_nfo = ""
+                        if lead_v is not None:
+                            dst_cid_nfo = (
+                                fid_moved_to.get(lead_v.task.fid)
+                                or dst_rel_to_cid.get(lead_v.task.dst_rel_dir)
+                                or lead_v.task.src_pid
+                                or ""
+                            )
                         if lead_v is not None and dst_cid_nfo:
-                            dir_names_low = set(existing_names.get(f"cid:{dst_cid_nfo}", set()))
-                            if dst_cid_nfo not in newly_created_cids and f"cid:{dst_cid_nfo}" not in existing_names:
+                            cache_k = f"cid:{dst_cid_nfo}"
+                            if dst_cid_nfo not in newly_created_cids and cache_k not in existing_names:
+                                fetched_nms: set[str] = set()
                                 try:
                                     for ch in self.api.list_dir_children(dst_cid_nfo, dirs_only=False):
                                         cnm = str(ch.get("name") or "").strip().lower()
                                         if cnm:
-                                            dir_names_low.add(cnm)
+                                            fetched_nms.add(cnm)
+                                except (BudgetExceededError, TidyCancelledError):
+                                    raise
                                 except Exception:
                                     pass
+                                existing_names[cache_k] = fetched_nms
+                            # 剔除本单元将在 P4 被删除的文件名，防止“先判存在跳过、后被 P4 删掉”
+                            p4_del_names_low = {
+                                str(it.get("name") or "").strip().lower()
+                                for it in (junk_deletes_by_unit.get(u_idx) or ())
+                                if str(it.get("src_pid") or "") == str(dst_cid_nfo)
+                            }
+                            dir_names_low = set(existing_names.get(cache_k, set())) - p4_del_names_low
                             v_final_name = fid_cur_name.get(lead_v.task.fid, lead_v.task.final_name)
                             nfo_name = f"{os.path.splitext(v_final_name)[0]}.nfo"
                             if nfo_name.lower() not in dir_names_low:
@@ -1078,17 +1096,21 @@ class P115Executor:
                                     nfo_bytes = render_movie_nfo_xml(nfo_meta).encode("utf-8")
                                     u_nfo = self.api.upload_small_bytes(nfo_name, nfo_bytes, pid=dst_cid_nfo)
                                     dir_names_low.add(nfo_name.lower())
+                                    existing_names.setdefault(cache_k, set()).add(nfo_name.lower())
                                     _write_log({
                                         "phase": "write_nfo",
                                         "cid": dst_cid_nfo,
                                         "fid": str(u_nfo.get("fid") or ""),
                                         "name": nfo_name,
                                         "size": len(nfo_bytes),
+                                        "sha1": str(u_nfo.get("sha1") or ""),
                                         "douban_id": nfo_meta.get("douban_id"),
                                     })
                                     _fsync_log()
                                     _notify_touched({dst_cid_nfo})
                                     emit(f"   [豆瓣 NFO] 已生成并{u_nfo.get('mode', '上传')}: {lead_v.task.dst_rel_dir}/{nfo_name}")
+                                except (BudgetExceededError, TidyCancelledError):
+                                    raise
                                 except Exception as exc:
                                     emit(f"   [警告] 生成/上传豆瓣 NFO 失败 ({nfo_name}): {exc}")
 
@@ -1104,17 +1126,21 @@ class P115Executor:
                                         poster_name = f"poster{img_ext}"
                                         u_pos = self.api.upload_small_bytes(poster_name, img_bytes, pid=dst_cid_nfo)
                                         dir_names_low.add(poster_name.lower())
+                                        existing_names.setdefault(cache_k, set()).add(poster_name.lower())
                                         _write_log({
                                             "phase": "write_poster",
                                             "cid": dst_cid_nfo,
                                             "fid": str(u_pos.get("fid") or ""),
                                             "name": poster_name,
                                             "size": len(img_bytes),
+                                            "sha1": str(u_pos.get("sha1") or ""),
                                             "douban_id": nfo_meta.get("douban_id"),
                                         })
                                         _fsync_log()
                                         _notify_touched({dst_cid_nfo})
                                         emit(f"   [豆瓣海报] 已下载并{u_pos.get('mode', '上传')}: {lead_v.task.dst_rel_dir}/{poster_name}")
+                                except (BudgetExceededError, TidyCancelledError):
+                                    raise
                                 except Exception as exc:
                                     emit(f"   [警告] 下载/上传豆瓣海报失败（已忽略）: {exc}")
 

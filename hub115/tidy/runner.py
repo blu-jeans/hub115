@@ -330,7 +330,7 @@ class TidyRunner:
                 self._log(f"[hub115-tidy] 唤醒 STRM/Emby 联动失败: {exc}")
         if kind in ("metadb_import", "metadb_adopt", "metadb_verify", "apply", "undo_writeback"):
             invalidate_metadb_status_cache()
-        if kind in ("metadb_import", "metadb_adopt") and final_job and final_job.get("state") == "done":
+        if kind in ("metadb_import", "metadb_adopt"):
             if self._on_config_reloaded is not None:
                 try:
                     self._on_config_reloaded()

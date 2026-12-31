@@ -46,6 +46,7 @@
         status: null,
         mdbUpdate: null,
         mdbUpdChecking: false,
+        mdbUpdStarting: false,
         scanCid: "",
         scanPath: "",
         scopeInfo: null,
@@ -1081,8 +1082,9 @@
         const fp = upd.fp || {};
         const mode = upd.local_mode || (TD.mdbState && TD.mdbState.mode) || "off";
         const relTag = upd.release_tag || meta.remote_date || fp.remote_date || "";
-        const relUrl = upd.release_url || "https://github.com/blu-jeans/hub115/releases/tag/metadb-v2";
-        const busy = !!TD.setImportJobId;
+        const rawRelUrl = String(upd.release_url || "").trim();
+        const relUrl = /^https?:\/\//i.test(rawRelUrl) ? rawRelUrl : "https://github.com/blu-jeans/hub115/releases/tag/metadb-v2";
+        const busy = !!(TD.setImportJobId || TD.mdbUpdStarting);
         const dis = busy ? "disabled" : "";
         const chkTimeTxt = upd.checked_at ? ` · 检查于 ${fmtUpdTime(upd.checked_at)}` : "";
 
@@ -1218,6 +1220,7 @@
     }
 
     async function startOfficialMetaDbUpdate(rolesCsv) {
+        if (TD.setImportJobId || TD.mdbUpdStarting) return;
         const roles = String(rolesCsv || "").split(",").map((x) => x.trim()).filter(Boolean);
         if (!roles.length) return;
         const upd = TD.mdbUpdate || {};
@@ -1237,17 +1240,20 @@
         const extWarn = isExt
             ? `<div class="hint" style="margin-top:8px;color:#fbbf24">当前为自有本地目录模式：切换至托管模式时，系统会自动把原目录 <code>ctmdb_local.sqlite</code> 无损复制一份到托管目录（原目录文件完整保留不删）。</div>`
             : "";
+        const pxChk = $("#setTidyImpProxy");
         const hasProxy = !!(TD.status && TD.status.proxy && TD.status.proxy.configured);
-        const wantProxy = ($("#setTidyImpProxy") && $("#setTidyImpProxy").checked) || hasProxy;
+        const wantProxy = pxChk ? (pxChk.dataset.touched === "1" ? !!pxChk.checked : (!!pxChk.checked || hasProxy)) : hasProxy;
         const pxHint = wantProxy ? "将经由已配置的整理代理下载" : "将直连 GitHub Releases 下载";
-        const ok = await confirmDlg(
-            "一键更新官方离线元数据库",
-            `即将流式下载、校验 SHA-256、执行防泄漏审计并原子切换：<br><div style="margin:6px 0">${names.join("<br>")}</div>` +
-            `<div class="hint">合计下载约 <b>${fmtBytes(totDl)}</b>（${pxHint}）。更新仅替换只读公共包，本机沉淀 <code>ctmdb_local.sqlite</code>、人工钉选与已整理入库的文件<b>完全不受影响</b>。</div>${extWarn}`,
-            { ok: "开始无损更新" }
-        );
-        if (!ok) return;
+        TD.mdbUpdStarting = true;
+        renderSettingsMetaDbUpdate(TD.mdbUpdate);
         try {
+            const ok = await confirmDlg(
+                "一键更新官方离线元数据库",
+                `即将流式下载、校验 SHA-256、执行防泄漏审计并原子切换：<br><div style="margin:6px 0">${names.join("<br>")}</div>` +
+                `<div class="hint">合计下载约 <b>${fmtBytes(totDl)}</b>（${pxHint}）。更新仅替换只读公共包，本机沉淀 <code>ctmdb_local.sqlite</code>、人工钉选与已整理入库的文件<b>完全不受影响</b>。</div>${extWarn}`,
+                { ok: "开始无损更新" }
+            );
+            if (!ok) return;
             const r = await api("/api/tidy/metadb/update-official", {
                 body: { roles, use_proxy: wantProxy },
             });
@@ -1257,6 +1263,9 @@
             pollSettingsImportJob(r.job_id);
         } catch (e) {
             toast("启动更新失败：" + e.message, "err");
+        } finally {
+            TD.mdbUpdStarting = false;
+            renderSettingsMetaDbUpdate(TD.mdbUpdate);
         }
     }
 
@@ -1276,6 +1285,13 @@
                 TD.mdbUpdate = upd;
                 if (window.HubMetaUpd && window.HubMetaUpd.set) window.HubMetaUpd.set(upd);
             }
+            const pxChk = $("#setTidyImpProxy");
+            if (pxChk && pxChk.dataset.touched !== "1" && st && st.proxy && st.proxy.configured) {
+                pxChk.checked = true;
+            }
+            const act = st.active_job;
+            const activeImpId = (act && ["metadb_import", "metadb_adopt", "metadb_verify"].includes(act.kind)) ? act.id : 0;
+            TD.setImportJobId = activeImpId;
             renderSettingsMetaDb(st, cand);
             renderSettingsMetaDbUpdate(TD.mdbUpdate);
             if (ov && $("#setTidyOverridesTxt")) {
@@ -1283,10 +1299,8 @@
                 const oc = $("#setTidyOvCnt");
                 if (oc) oc.textContent = `${ov.count || 0} 条`;
             }
-            const act = st.active_job;
-            if (act && ["metadb_import", "metadb_adopt", "metadb_verify"].includes(act.kind)) {
-                TD.setImportJobId = act.id;
-                pollSettingsImportJob(act.id);
+            if (activeImpId) {
+                pollSettingsImportJob(activeImpId);
             }
         } catch (_) {}
     }
@@ -1733,6 +1747,10 @@
             finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
         });
 
+        $("#setTidyImpProxy")?.addEventListener("change", (ev) => {
+            ev.target.dataset.touched = "1";
+        });
+
         $("#setTidyImportBtn")?.addEventListener("click", async () => {
             const url = ($("#setTidyImpUrl") ? $("#setTidyImpUrl").value : "").trim();
             if (!url) { toast("请填写远程公开包直链 URL（支持 .sqlite / .db / .gz / .zip / .xz）", "err"); return; }
@@ -1746,6 +1764,7 @@
                     body: { url, sha256: sha, use_proxy: useProxy },
                 });
                 TD.setImportJobId = r.job_id;
+                renderSettingsMetaDbUpdate(TD.mdbUpdate);
                 toast("已开始后台流式导入并审计公开数据集，请查看进度条", "info");
                 pollSettingsImportJob(r.job_id);
             } catch (e) { toast(e.message, "err"); }
@@ -1773,6 +1792,7 @@
             try {
                 const r = await api("/api/tidy/metadb/verify", { body: {} });
                 TD.setImportJobId = r.job_id;
+                renderSettingsMetaDbUpdate(TD.mdbUpdate);
                 toast("已发起 PRAGMA quick_check 完整性体检", "info");
                 pollSettingsImportJob(r.job_id);
             } catch (e) { toast(e.message, "err"); }

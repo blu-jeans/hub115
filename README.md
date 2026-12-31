@@ -4,7 +4,7 @@
 
 **直连网盘官方 API · 100% 纯 Python 标准库的开源多云管理、防封备份与 Emby 302 播放全栈中枢**
 
-[![Version](https://img.shields.io/badge/Release-v0.12.14-2563EB?style=flat-square)](https://github.com/blu-jeans/hub115/releases/latest)
+[![Version](https://img.shields.io/badge/Release-v0.12.15-2563EB?style=flat-square)](https://github.com/blu-jeans/hub115/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#原生-python-部署无-docker)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981?style=flat-square)](#核心特性与界面预览)
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
@@ -203,7 +203,7 @@ python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
 - **发布页**：[`metadb-v2` Release](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)
 - **核心元数据包（必选，~900 MiB `.sqlite.gz`）**：含 47.7 万+ 影视主记录、多语言别名与 FTS5 索引；
 - **文件指纹包（可选，~165 MiB `.sqlite.gz`）**：含 69.1 万+ 视频与原盘 SHA-1 指纹，用于 L0 秒级命中；
-- 在面板 **「系统设置 → 媒体整理」** 直接粘贴直链即可一键流式下载、解压、审计并启用；本地沉淀写入独立 `ctmdb_local.sqlite`，升级公开包永不覆盖。
+- 在面板 **「系统设置 → 媒体整理」** 自动检测官方最新版本并支持一键流式下载、校验、防泄漏审计与原子切换；本地沉淀独立写入 `ctmdb_local.sqlite`，升级公开包零合并、永不覆盖本机数据。
 
 </details>
 

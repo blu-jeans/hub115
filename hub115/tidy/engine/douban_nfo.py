@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 import urllib.request
 from typing import Any, Mapping, Optional
 from xml.etree import ElementTree as ET
@@ -23,10 +24,17 @@ _INVALID_POSTER_MARKERS = (
     "default_medium",
     "no_poster",
 )
-_POSTER_HOST_RE = re.compile(r"^https?://[a-z0-9.-]*doubanio\.com/", re.I)
-_POSTER_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp)(?:\?.*)?$", re.I)
+_POSTER_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp)$", re.I)
 _ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _CJK_START_BILINGUAL_RE = re.compile(r"^([\u3400-\u4dbf\u4e00-\u9fff·•・]+)\s+[A-Za-z][A-Za-z0-9 .,'\-]+$")
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
+
+def _clean_xml_text(raw: Any) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return ""
+    return _XML_ILLEGAL_RE.sub("", s).strip()
 
 
 def _clean_person_name(raw: Any) -> str:
@@ -47,9 +55,37 @@ def is_valid_douban_poster_url(url: Any) -> bool:
     low = s.lower()
     if any(mk in low for mk in _INVALID_POSTER_MARKERS):
         return False
-    if not _POSTER_HOST_RE.match(s):
+    try:
+        u = urllib.parse.urlsplit(s)
+    except ValueError:
         return False
-    return bool(_POSTER_EXT_RE.search(s))
+    if u.scheme.lower() not in ("http", "https"):
+        return False
+    if u.username is not None or u.password is not None or u.port is not None:
+        return False
+    host = (u.hostname or "").strip().lower().rstrip(".")
+    if not host or ".." in host:
+        return False
+    if host != "doubanio.com" and not host.endswith(".doubanio.com"):
+        return False
+    return bool(_POSTER_EXT_RE.search(u.path or ""))
+
+
+class _SafeDoubanRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """仅允许在 doubanio.com 白名单内最多跳转 3 次，阻断重定向 SSRF。"""
+
+    def __init__(self, max_hops: int = 3):
+        self._max_hops = max_hops
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._hops += 1
+        if self._hops > self._max_hops:
+            raise urllib.error.HTTPError(newurl, code, "too many redirects", headers, fp)
+        target = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
+        if not is_valid_douban_poster_url(target):
+            raise urllib.error.HTTPError(target, 403, "blocked redirect outside doubanio.com", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, target)
 
 
 def _is_valid_image_bytes(data: bytes) -> bool:
@@ -85,7 +121,7 @@ def download_douban_poster(
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
     req = urllib.request.Request(s, headers=headers, method="GET")
-    handlers: list[Any] = []
+    handlers: list[Any] = [_SafeDoubanRedirectHandler(max_hops=3)]
     px = str(proxy or "").strip()
     if px:
         handlers.append(urllib.request.ProxyHandler({"http": px, "https": px}))
@@ -93,6 +129,9 @@ def download_douban_poster(
     try:
         with opener.open(req, timeout=float(timeout)) as resp:
             if getattr(resp, "status", 200) != 200:
+                return None
+            final_url = str(resp.geturl() or s)
+            if not is_valid_douban_poster_url(final_url):
                 return None
             data = resp.read(8 * 1024 * 1024 + 1)
     except Exception:
@@ -109,10 +148,11 @@ def download_douban_poster(
 
 
 def _add_text(parent: ET.Element, tag: str, val: Any, attrib: Optional[dict[str, str]] = None) -> Optional[ET.Element]:
-    s = str(val if val is not None else "").strip()
+    s = _clean_xml_text(val)
     if not s:
         return None
-    el = ET.SubElement(parent, tag, attrib or {})
+    clean_attr = {str(k): _clean_xml_text(v) for k, v in (attrib or {}).items()}
+    el = ET.SubElement(parent, tag, clean_attr)
     el.text = s
     return el
 
@@ -191,42 +231,52 @@ def render_movie_nfo_xml(meta: Mapping[str, Any]) -> str:
             if rcnt > 0:
                 _add_text(rel, "votes", str(rcnt))
 
+    def _iter_list(raw: Any) -> list[Any]:
+        if raw is None or isinstance(raw, (str, bytes)):
+            return [raw] if isinstance(raw, str) and raw.strip() else []
+        return list(raw) if isinstance(raw, (list, tuple, set)) else []
+
     seen_g: set[str] = set()
-    for g in (meta.get("genres") or ()):
-        gs = str(g or "").strip()
+    for g in _iter_list(meta.get("genres")):
+        gs = _clean_xml_text(g)
         if gs and gs not in seen_g:
             seen_g.add(gs)
             _add_text(root, "genre", gs)
 
     seen_c: set[str] = set()
-    for c in (meta.get("countries") or ()):
-        cs = str(c or "").strip()
+    for c in _iter_list(meta.get("countries")):
+        cs = _clean_xml_text(c)
         if cs and cs not in seen_c:
             seen_c.add(cs)
             _add_text(root, "country", cs)
 
     seen_d: set[str] = set()
-    for d in (meta.get("directors") or ()):
-        ds = _clean_person_name(d)
+    for d in _iter_list(meta.get("directors")):
+        ds = _clean_xml_text(_clean_person_name(d))
         if ds and ds not in seen_d:
             seen_d.add(ds)
             _add_text(root, "director", ds)
 
     seen_a: set[str] = set()
-    for idx_a, a in enumerate(meta.get("cast") or ()):
+    for a in _iter_list(meta.get("cast")):
         if len(seen_a) >= 15:
             break
-        as_nm = _clean_person_name(a)
+        as_nm = _clean_xml_text(_clean_person_name(a))
         if as_nm and as_nm not in seen_a:
             seen_a.add(as_nm)
             ael = ET.SubElement(root, "actor")
             _add_text(ael, "name", as_nm)
-            _add_text(ael, "order", str(idx_a))
+            _add_text(ael, "order", str(len(seen_a) - 1))
 
     if douban_id:
-        did_s = str(int(douban_id))
-        _add_text(root, "uniqueid", did_s, {"type": "douban", "default": "true"})
-        _add_text(root, "doubanid", did_s)
+        try:
+            did_i = int(douban_id)
+        except (TypeError, ValueError):
+            did_i = 0
+        if did_i > 0:
+            did_s = str(did_i)
+            _add_text(root, "uniqueid", did_s, {"type": "douban", "default": "true"})
+            _add_text(root, "doubanid", did_s)
     if imdb_id:
         _add_text(root, "uniqueid", imdb_id, {"type": "imdb"})
         _add_text(root, "imdbid", imdb_id)

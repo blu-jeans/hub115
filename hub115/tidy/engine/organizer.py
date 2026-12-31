@@ -1806,8 +1806,33 @@ def run_tidy(
 
                 for op_, _, sz in r["others"]:
                     _plan_op(cur_ops, op_, os.path.join(movie_dir, os.path.basename(op_)), "其他大文件保留", src_size=sz, dup_bucket=cur_dups)
-                if cfg.clean_junk:
-                    for jp, _, _ in r["junk"]:
+                is_douban_only_unit = bool((res.douban_id and not res.tmdb_id) or getattr(res, "nfo_meta", None))
+                kept_v_stems_low = {
+                    os.path.splitext(nst)[0].lower() if "." in nst else nst.lower()
+                    for nst in vid_stem_map.values()
+                }
+                for jp, _, jsz in r["junk"]:
+                    jbase = os.path.basename(jp)
+                    jlow = jbase.lower()
+                    jstem, jext = os.path.splitext(jlow)
+                    keep_db_sidecar = False
+                    if is_douban_only_unit:
+                        if jlow in ("poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "movie.nfo"):
+                            keep_db_sidecar = True
+                        elif jext == ".nfo" and (
+                            jstem in kept_v_stems_low
+                            or any(jstem == ost.lower() for ost in vid_stem_map)
+                        ):
+                            keep_db_sidecar = True
+                    if keep_db_sidecar:
+                        dst_jname = jbase
+                        if jext == ".nfo" and jlow != "movie.nfo":
+                            for ost, nst in sorted(vid_stem_map.items(), key=lambda x: -len(x[0])):
+                                if jstem == ost.lower():
+                                    dst_jname = nst + os.path.splitext(jbase)[1]
+                                    break
+                        _plan_op(cur_ops, jp, os.path.join(movie_dir, dst_jname), "豆瓣元数据/海报保留", src_size=jsz, dup_bucket=cur_dups)
+                    elif cfg.clean_junk:
                         op_del = {"act": "delete", "src": jp, "dst": "", "reason": "清理旧元数据", "is_video": False}
                         cur_ops.append(op_del)
                         all_ops_flat.append(op_del)

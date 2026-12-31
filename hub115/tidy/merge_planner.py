@@ -755,11 +755,12 @@ def build_target_index(
                         series_nm=defs_e.series_root_name or "剧集",
                     )
                     idx.by_mapping_tmdb.setdefault((mname, wr.tmdb_ns, wr.work_key), []).append(wr)
-        # 若配置了无 TMDB 豆瓣电影的独立 115 云端目录（尚未建立 Emby 映射），按需解析其 CID 并建立轻量撞库索引
+        # 若配置了无 TMDB 豆瓣电影的独立 115 云端目录（尚未建立 Emby 映射），只读解析其 CID（预览期绝不写云端建目录）
         db_cloud = str(eff_cfg.get("douban_movie_target_cloud") or "").strip()
         douban_needed = {wk for wk in all_needed if wk[0] == "douban"}
         if db_cloud and douban_needed:
             try:
+                db_cid = ""
                 if db_cloud.isdigit():
                     db_cid = db_cloud
                     anc_db = api.get_dir_ancestors(db_cid)
@@ -768,18 +769,22 @@ def build_target_index(
                     db_path = "/" + db_cloud.strip("/")
                     try:
                         db_cid = str(api.resolve_path_to_cid(db_path))
-                    except Exception:
-                        # 目录尚未在 115 创建时自动逐级幂等创建
-                        db_cid = str(api.ensure_dir(db_path.strip("/"), pid="0"))
-                db_works, db_dir_map, _ = _fetch_cloud_target_for_root(
-                    api,
-                    db_cid,
-                    db_path,
-                    "__douban_cloud__",
-                    douban_needed,
-                    is_tv_hint=False,
-                    cancel_fn=cancel_fn,
-                )
+                    except FileNotFoundError:
+                        # 只读预览阶段绝不写云端建目录：标记为待 M0 创建的空目标根
+                        db_cid = ""
+                if db_cid:
+                    db_works, db_dir_map, _ = _fetch_cloud_target_for_root(
+                        api,
+                        db_cid,
+                        db_path,
+                        "__douban_cloud__",
+                        douban_needed,
+                        is_tv_hint=False,
+                        cancel_fn=cancel_fn,
+                    )
+                else:
+                    db_works, db_dir_map = [], {}
+                    idx.warnings.append(f"无 TMDB 电影独立目录 {db_path} 尚未在 115 存在，将在确认执行 M0 阶段自动创建")
                 idx.roots["__douban_cloud__"] = {
                     "cloud_cid": db_cid,
                     "cloud_path": db_path,
@@ -790,7 +795,7 @@ def build_target_index(
                     wr.tmdb_ns = "movie"
                     idx.by_mapping_tmdb.setdefault(("__douban_cloud__", "movie", wr.work_key), []).append(wr)
             except Exception as exc:
-                idx.warnings.append(f"无 TMDB 电影独立目录 {db_cloud} 无法解析/创建: {exc}")
+                idx.warnings.append(f"无 TMDB 电影独立目录 {db_cloud} 无法解析: {exc}")
     finally:
         if conn is not None:
             conn.close()
@@ -1057,12 +1062,17 @@ def build_merge_preview_plan(
         # 解析写入目标与参与跨库洗删比对的映射列表
         if mode == "emby":
             if media_kind == "movie" and is_douban_only:
+                explicit_db_tgt = str(eff_cfg.get("douban_movie_target") or "").strip()
                 if douban_movie_target_mp and douban_movie_target_mp in target_idx.roots:
                     write_mp = douban_movie_target_mp
                     compare_mps = [write_mp]
                 elif "__douban_cloud__" in target_idx.roots:
                     write_mp = "__douban_cloud__"
                     compare_mps = ["__douban_cloud__"]
+                elif explicit_db_tgt:
+                    # 用户显式配置了无 TMDB 独立目标但不可用/已停用：安全跳过，严禁静默落入 TMDB 主电影库
+                    write_mp = ""
+                    compare_mps = []
                 else:
                     write_mp = movie_target_mp
                     compare_mps = list(movie_compare_mps)
@@ -1272,6 +1282,7 @@ def build_merge_preview_plan(
             work_fully_emptied = (not surv_fids_in_w) and (not will_receive_new)
             work_fully_emptied_by_wcid[wcid] = work_fully_emptied
 
+            _clean_mp = lambda m: "" if (not m or str(m) == "__douban_cloud__") else str(m)
             for tf, win_c, rsn in washed_list:
                 old_delete_ops.append({
                     "fid": tf.fid,
@@ -1294,49 +1305,58 @@ def build_merge_preview_plan(
                     "winner_name": str(win_c.get("name") or ""),
                     "winner_size": int(win_c.get("size") or 0),
                     "winner_sha1": str(win_c.get("sha1") or ""),
-                    "winner_mapping": dst_mapping_name if win_c.get("origin") == "new" else str(win_c.get("mapping_name") or ""),
+                    "winner_mapping": _clean_mp(dst_mapping_name if win_c.get("origin") == "new" else win_c.get("mapping_name")),
                 })
                 total_old_del_vids += 1
                 total_old_freed_bytes += tf.size
-                if mode == "emby":
+                if mode == "emby" and eff_wr_mp:
                     est_strm_del += 1
 
-            # 精准清理旧库中归属被洗视频的伴随字幕（或在旧目录全洗空时清理全部残余字幕）
+            # 精准清理旧库中归属被洗视频的伴随字幕与元数据（或在旧目录全洗空时清理全部残余字幕与 .nfo/海报）
+            _OLD_META_IMGS = {"poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "fanart.jpg", "fanart.png", "thumb.jpg", "thumb.png"}
             w_all_vrels = [f.rel_to_work for f in wr.files if f.kind == "video"]
             w_vid_by_rel = {f.rel_to_work: f for f in wr.files if f.kind == "video"}
             rep_win_c = washed_list[0][1]
             rep_rsn = washed_list[0][2]
             for fsub in wr.files:
-                if fsub.kind != "subtitle":
+                fsub_low = fsub.name.lower()
+                is_sub = (fsub.kind == "subtitle")
+                is_meta_f = (fsub.kind == "other" and (fsub_low.endswith(".nfo") or fsub_low in _OLD_META_IMGS))
+                if not is_sub and not is_meta_f:
                     continue
                 if work_fully_emptied:
                     matched_del = True
-                    sub_win_c, sub_rsn = rep_win_c, f"旧作品目录整部洗空清理字幕（{rep_rsn}）"
-                else:
+                    sub_win_c = rep_win_c
+                    sub_rsn = f"旧作品目录整部洗空清理{'字幕' if is_sub else '元数据/海报'}（{rep_rsn}）"
+                elif is_sub or (fsub_low.endswith(".nfo") and fsub_low not in ("movie.nfo", "tvshow.nfo", "season.nfo")):
                     own_rel = match_sidecar(fsub.rel_to_work, w_all_vrels) if w_all_vrels else None
                     own_v = w_vid_by_rel.get(own_rel) if own_rel else None
                     if own_v is not None and own_v.fid in washed_fids_in_w and own_v.fid not in surv_fids_in_w:
                         w_hit = washed_old_map[own_v.fid]
                         matched_del = True
-                        sub_win_c, sub_rsn = w_hit[0], f"旧版附属字幕随主视频洗删（{w_hit[1]}）"
+                        sub_win_c = w_hit[0]
+                        sub_rsn = f"旧版附属{'字幕' if is_sub else 'NFO'}随主视频洗删（{w_hit[1]}）"
                     else:
                         matched_del = False
                         sub_win_c, sub_rsn = {}, ""
+                else:
+                    matched_del = False
+                    sub_win_c, sub_rsn = {}, ""
                 if matched_del:
                     old_delete_ops.append({
                         "fid": fsub.fid,
                         "parent_cid": fsub.parent_cid,
                         "name": fsub.name,
                         "rel_to_work": fsub.rel_to_work,
-                        "mapping_name": wr.mapping_name,
-                        "mapping_label": avail_label_by_name.get(wr.mapping_name, wr.mapping_name or "目标目录"),
+                        "mapping_name": eff_wr_mp,
+                        "mapping_label": avail_label_by_name.get(eff_wr_mp, eff_wr_mp or wr.mapping_cloud_path or "目标目录"),
                         "work_cid": wr.work_cid,
                         "work_folder": wr.folder_name,
                         "display_path": f"{wr.mapping_cloud_path.rstrip('/')}/{_join_rel(wr.rel_path, fsub.rel_to_work)}",
                         "size": fsub.size,
                         "sha1": fsub.sha1,
                         "pickcode": fsub.pickcode,
-                        "file_kind": "subtitle",
+                        "file_kind": "subtitle" if is_sub else "meta",
                         "reason": sub_rsn,
                         "winner_fid": str(sub_win_c.get("fid") or ""),
                         "winner_parent_cid": str(sub_win_c.get("parent_cid") or ""),
@@ -1344,9 +1364,10 @@ def build_merge_preview_plan(
                         "winner_name": str(sub_win_c.get("name") or ""),
                         "winner_size": int(sub_win_c.get("size") or 0),
                         "winner_sha1": str(sub_win_c.get("sha1") or ""),
-                        "winner_mapping": dst_mapping_name if sub_win_c.get("origin") == "new" else str(sub_win_c.get("mapping_name") or ""),
+                        "winner_mapping": _clean_mp(dst_mapping_name if sub_win_c.get("origin") == "new" else sub_win_c.get("mapping_name")),
                     })
-                    total_old_del_subs += 1
+                    if is_sub:
+                        total_old_del_subs += 1
                     total_old_freed_bytes += fsub.size
 
         old_delete_fids: set[str] = {str(od["fid"]) for od in old_delete_ops if od.get("fid")}
@@ -1426,13 +1447,16 @@ def build_merge_preview_plan(
             })
             planned_dst_rel_names.add(_join_rel(sub_rel, v.name).lower())
             total_moves += 1
-            if mode == "emby":
+            if mode == "emby" and dst_mapping_name:
                 est_strm_add += 1
                 involved_write_mappings.add(dst_mapping_name)
 
         # 源侧败者视频（被旧库洗掉或重复）
         for fid, (win_c, rsn) in washed_src_map.items():
             u, v = src_entry_by_fid[fid]
+            w_mp_c = str(win_c.get("mapping_name") or "")
+            if w_mp_c == "__douban_cloud__":
+                w_mp_c = ""
             rec_item = {
                 "fid": v.fid,
                 "src_parent_cid": v.parent_cid,
@@ -1448,7 +1472,7 @@ def build_merge_preview_plan(
                 "winner_name": str(win_c.get("name") or ""),
                 "winner_size": int(win_c.get("size") or 0),
                 "winner_sha1": str(win_c.get("sha1") or ""),
-                "winner_mapping": str(win_c.get("mapping_name") or ""),
+                "winner_mapping": w_mp_c,
             }
             if source_loser_action == "trash":
                 src_delete_ops.append(rec_item)
@@ -1640,19 +1664,86 @@ def build_merge_preview_plan(
                     planned_dst_rel_names.add(ex_key)
                     total_moves += 1
 
-            # 伴随元数据（.nfo 与 poster/fanart/thumb 海报图）：随胜出视频一并迁入目标目录（确保纯豆瓣 NFO + 海报不丢失）
+            # 伴随元数据（.nfo 与 poster/fanart/thumb 海报图）：随胜出视频保留层级迁入，随败者或目标重名安全清理
             _META_IMG_NAMES = {"poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "fanart.jpg", "fanart.png", "thumb.jpg", "thumb.png"}
             meta_files_in_u = [
                 ot for ot in u.others
                 if ot.name.lower().endswith(".nfo") or ot.name.lower() in _META_IMG_NAMES
             ]
             if meta_files_in_u:
+                dst_file_by_rel_low = {tf.rel_to_work.lower(): tf for tf in surviving_dst_files}
+                dst_file_by_sha1 = {tf.sha1: tf for tf in surviving_dst_files if len(tf.sha1) == 40}
+                lead_surv_v = next((v for v in u.videos if v.fid in src_vid_dst_subrel), None)
                 if surviving_src_fids:
                     for mf in meta_files_in_u:
-                        m_key = mf.name.lower()
-                        if (len(mf.sha1) == 40 and mf.sha1 in existing_dst_sha1s) or m_key in planned_dst_rel_names:
+                        mlow = mf.name.lower()
+                        # 专属单视频 .nfo 绑定所属视频：若归属败者视频则随败者清理，绝不误迁入目标库
+                        own_v_m = None
+                        if mlow.endswith(".nfo") and mlow not in ("movie.nfo", "tvshow.nfo", "season.nfo"):
+                            own_rel_m = match_sidecar(mf.rel_to_work, u_all_vpaths) if u_all_vpaths else None
+                            own_v_m = u_v_by_rel.get(own_rel_m) if own_rel_m else None
+                        if own_v_m is not None and own_v_m.fid in washed_src_map:
+                            if source_loser_action == "trash":
+                                w_c_m, rsn_m = washed_src_map[own_v_m.fid]
+                                w_mp_m = "" if str(w_c_m.get("mapping_name") or "") == "__douban_cloud__" else str(w_c_m.get("mapping_name") or "")
+                                src_delete_ops.append({
+                                    "fid": mf.fid,
+                                    "src_parent_cid": mf.parent_cid,
+                                    "name": mf.name,
+                                    "src_path": mf.cloud_path,
+                                    "size": mf.size,
+                                    "sha1": mf.sha1,
+                                    "file_kind": "meta",
+                                    "reason": f"源侧败者视频专属 NFO 随主视频清理（{rsn_m}）",
+                                    "winner_fid": str(w_c_m.get("fid") or ""),
+                                    "winner_parent_cid": str(w_c_m.get("parent_cid") or ""),
+                                    "winner_origin": str(w_c_m.get("origin") or ""),
+                                    "winner_name": str(w_c_m.get("name") or ""),
+                                    "winner_size": int(w_c_m.get("size") or 0),
+                                    "winner_sha1": str(w_c_m.get("sha1") or ""),
+                                    "winner_mapping": w_mp_m,
+                                })
                             continue
-                        dst_existing_cid = _lookup_subdir_cid(dst_work_rec, "")
+                        # 剧集保留原有子目录层级（单集 NFO 跟随所属集目标子目录，分季 poster/season.nfo 留在季目录），不拍平到剧集根
+                        m_sub_rel = ""
+                        if media_kind == "tv":
+                            if own_v_m is not None and own_v_m.fid in src_vid_dst_subrel:
+                                m_sub_rel = src_vid_dst_subrel[own_v_m.fid]
+                            elif "/" in mf.rel_to_work:
+                                m_sub_rel = mf.rel_to_work.rsplit("/", 1)[0]
+                        m_key = _join_rel(m_sub_rel, mf.name).lower()
+                        dup_dst = (
+                            dst_file_by_sha1.get(mf.sha1) if len(mf.sha1) == 40 else None
+                        ) or dst_file_by_rel_low.get(m_key)
+                        if dup_dst is not None or m_key in planned_dst_rel_names:
+                            if source_loser_action == "trash" and (dup_dst is not None or lead_surv_v is not None):
+                                if dup_dst is not None:
+                                    win_fid_m, win_pid_m, win_orig_m = dup_dst.fid, dup_dst.parent_cid, "old"
+                                    win_nm_m, win_sz_m, win_sha_m = dup_dst.name, dup_dst.size, dup_dst.sha1
+                                else:
+                                    assert lead_surv_v is not None
+                                    win_fid_m, win_pid_m, win_orig_m = lead_surv_v.fid, lead_surv_v.parent_cid, "new"
+                                    win_nm_m, win_sz_m, win_sha_m = lead_surv_v.name, lead_surv_v.size, lead_surv_v.sha1
+                                src_delete_ops.append({
+                                    "fid": mf.fid,
+                                    "src_parent_cid": mf.parent_cid,
+                                    "name": mf.name,
+                                    "src_path": mf.cloud_path,
+                                    "size": mf.size,
+                                    "sha1": mf.sha1,
+                                    "file_kind": "meta",
+                                    "reason": "目标目录已存在同名/同内容元数据或海报，清理源侧冗余",
+                                    "winner_fid": win_fid_m,
+                                    "winner_parent_cid": win_pid_m,
+                                    "winner_origin": win_orig_m,
+                                    "winner_name": win_nm_m,
+                                    "winner_size": win_sz_m,
+                                    "winner_sha1": win_sha_m,
+                                    "winner_mapping": dst_mapping_name,
+                                })
+                            continue
+                        m_dst_rel_dir = _join_rel(dst_work_rel, m_sub_rel)
+                        dst_existing_cid = _lookup_subdir_cid(dst_work_rec, m_sub_rel)
                         move_ops.append({
                             "fid": mf.fid,
                             "src_parent_cid": mf.parent_cid,
@@ -1661,10 +1752,10 @@ def build_merge_preview_plan(
                             "dst_mapping": dst_mapping_name,
                             "dst_root_cid": dst_root_cid,
                             "dst_root_path": dst_root_path,
-                            "dst_rel_dir": dst_work_rel,
+                            "dst_rel_dir": m_dst_rel_dir,
                             "dst_existing_dir_cid": dst_existing_cid,
                             "dst_name": mf.name,
-                            "dst_display": f"{dst_root_path.rstrip('/')}/{_join_rel(dst_work_rel, mf.name)}",
+                            "dst_display": f"{dst_root_path.rstrip('/')}/{_join_rel(m_dst_rel_dir, mf.name)}",
                             "size": mf.size,
                             "sha1": mf.sha1,
                             "pickcode": mf.pickcode,
@@ -1675,6 +1766,7 @@ def build_merge_preview_plan(
                         total_moves += 1
                 elif source_loser_action == "trash" and washed_src_map:
                     any_win = next(iter(washed_src_map.values()))[0]
+                    w_mp_a = "" if str(any_win.get("mapping_name") or "") == "__douban_cloud__" else str(any_win.get("mapping_name") or "")
                     for mf in meta_files_in_u:
                         src_delete_ops.append({
                             "fid": mf.fid,
@@ -1691,7 +1783,7 @@ def build_merge_preview_plan(
                             "winner_name": str(any_win.get("name") or ""),
                             "winner_size": int(any_win.get("size") or 0),
                             "winner_sha1": str(any_win.get("sha1") or ""),
-                            "winner_mapping": str(any_win.get("mapping_name") or ""),
+                            "winner_mapping": w_mp_a,
                         })
 
         # ---- P1-1 收集可能变空的旧库子目录（硬排除本轮接收新文件的所有目标目录及其祖先，防止 115 异步延迟误删新入库目录）
@@ -1734,7 +1826,7 @@ def build_merge_preview_plan(
                     "cid": dcid,
                     "parent_cid": dpid,
                     "name": dname,
-                    "mapping_name": wr.mapping_name,
+                    "mapping_name": "" if wr.mapping_name == "__douban_cloud__" else wr.mapping_name,
                     "work_cid": wr.work_cid,
                     "rel_sub": rel_sub,
                 })

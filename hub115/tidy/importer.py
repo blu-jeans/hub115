@@ -56,6 +56,9 @@ _EXTRA_FORBIDDEN_V4 = (
 )
 _EXTRA_FORBIDDEN_V6 = (
     ipaddress.ip_network("fec0::/10"),       # 历史站点本地地址
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 映射地址（可封装 127.0.0.1 / 169.254.169.254）
+    ipaddress.ip_network("64:ff9b:1::/48"),  # 本地 NAT64 前缀
+    ipaddress.ip_network("::/96"),           # 已废弃 IPv4 兼容 IPv6 地址（如 ::127.0.0.1）
 )
 
 
@@ -123,6 +126,8 @@ def validate_import_url(
         raise TidyError("URL 端口非法", status=400)
 
     if not resolve_dns:
+        if "%" in host:
+            raise TidyError(f"安全拦截：主机名不能包含 zone ID ({host})", status=403)
         if not allow_private:
             h_low = host.lower().rstrip(".")
             try:
@@ -138,13 +143,15 @@ def validate_import_url(
                         status=403,
                     )
             else:
+                tld = h_low.rsplit(".", 1)[-1] if "." in h_low else ""
                 if (
                     h_low in ("localhost", "ip6-localhost", "ip6-loopback")
                     or h_low.endswith((".localhost", ".local", ".internal", ".home.arpa", ".lan"))
                     or "." not in h_low
+                    or not any("a" <= ch <= "z" for ch in tld)
                 ):
                     raise TidyError(
-                        f"安全拦截：禁止通过代理访问本地/内网主机名 ({host})",
+                        f"安全拦截：禁止通过代理访问本地/内网或非标准 IP 主机名 ({host})",
                         status=403,
                     )
         return u, []
@@ -232,7 +239,8 @@ def _open_import_response(
         host = u.hostname or ""
         port = u.port or (443 if scheme == "https" else 80)
         path_q = (u.path or "/") + (f"?{u.query}" if u.query else "")
-        host_hdr = host if ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)) else f"{host}:{port}"
+        host_fmt = f"[{host}]" if ":" in host else host
+        host_hdr = host_fmt if ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)) else f"{host_fmt}:{port}"
 
         headers = {
             "Host": host_hdr,
@@ -248,87 +256,15 @@ def _open_import_response(
         req_target = path_q
 
         if use_proxy_mode and proxy_spec is not None:
-            # 代理模式交由代理端做远端 DNS 解析（HTTP CONNECT 域名 / SOCKS5h ATYP=3），避免本地 DNS 污染（127.0.0.1 / Fake-IP）误拦
-            target_netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            # 代理模式统一复用隔离代理连接器（HTTP CONNECT / SOCKS5h ATYP=0x03 远端解析 + 完整短读/泄漏防护），
+            # 避免本地 DNS 污染（127.0.0.1 / Fake-IP）误拦；非内网白名单模式下强制 HTTPS 防代理侧明文 SSRF。
             if scheme == "https":
-                if proxy_spec.type == "http":
-                    try:
-                        raw_c = http.client.HTTPConnection(proxy_spec.host, proxy_spec.port, timeout=timeout)
-                        raw_c.connect()
-                        ct_hdrs: dict[str, str] = {"Host": target_netloc}
-                        if proxy_spec.has_auth:
-                            import base64
-
-                            cred = base64.b64encode(f"{proxy_spec.user}:{proxy_spec.password}".encode("utf-8")).decode("ascii")
-                            ct_hdrs["Proxy-Authorization"] = f"Basic {cred}"
-                        raw_c.putrequest("CONNECT", target_netloc, skip_host=True)
-                        for hk, hv in ct_hdrs.items():
-                            raw_c.putheader(hk, hv)
-                        raw_c.endheaders()
-                        ct_resp = raw_c.getresponse()
-                        if ct_resp.status != 200:
-                            raw_c.close()
-                            raise TidyError(f"HTTP 代理 CONNECT 失败 (HTTP {ct_resp.status})", status=502)
-                        tls_sock = ssl_ctx.wrap_socket(raw_c.sock, server_hostname=host)
-                        conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl_ctx)
-                        conn.sock = tls_sock
-                    except TidyError:
-                        raise
-                    except Exception as exc:
-                        raise TidyError(f"经 HTTP 代理连接失败 ({mask_import_url(cur_url)}): {exc}", status=502) from exc
-                else:
-                    # SOCKS5h：域名走 ATYP=0x03 远端解析，IP 字面量走 ATYP=0x01/0x04
-                    try:
-                        import struct as _st
-
-                        raw_s = socket.create_connection((proxy_spec.host, proxy_spec.port), timeout=timeout)
-                        try:
-                            methods = b"\x00\x02" if proxy_spec.has_auth else b"\x00"
-                            raw_s.sendall(b"\x05" + bytes([len(methods)]) + methods)
-                            greet = raw_s.recv(2)
-                            if len(greet) != 2 or greet[0] != 5 or greet[1] == 0xFF:
-                                raise TidyError("SOCKS5 代理认证协商失败", status=502)
-                            if greet[1] == 2:
-                                ub = proxy_spec.user.encode("utf-8")
-                                pb = proxy_spec.password.encode("utf-8")
-                                raw_s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
-                                aresp = raw_s.recv(2)
-                                if len(aresp) != 2 or aresp[1] != 0:
-                                    raise TidyError("SOCKS5 代理认证失败", status=502)
-                            try:
-                                ip_obj = ipaddress.ip_address(host)
-                                atyp = b"\x01" if ip_obj.version == 4 else b"\x04"
-                                addr_payload = atyp + ip_obj.packed
-                            except ValueError:
-                                hb = host.encode("idna")
-                                if len(hb) > 255:
-                                    raise TidyError("目标域名长度超限", status=400)
-                                addr_payload = b"\x03" + bytes([len(hb)]) + hb
-                            raw_s.sendall(b"\x05\x01\x00" + addr_payload + _st.pack("!H", port))
-                            rh = raw_s.recv(4)
-                            if len(rh) != 4 or rh[1] != 0:
-                                raise TidyError(f"SOCKS5 代理连接目标失败 (code={rh[1] if len(rh) > 1 else -1})", status=502)
-                            if rh[3] == 1:
-                                raw_s.recv(6)
-                            elif rh[3] == 4:
-                                raw_s.recv(18)
-                            elif rh[3] == 3:
-                                dlen = raw_s.recv(1)
-                                raw_s.recv((dlen[0] if dlen else 0) + 2)
-                            tls_sock = ssl_ctx.wrap_socket(raw_s, server_hostname=host)
-                            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl_ctx)
-                            conn.sock = tls_sock
-                        except Exception:
-                            try:
-                                raw_s.close()
-                            except OSError:
-                                pass
-                            raise
-                    except TidyError:
-                        raise
-                    except Exception as exc:
-                        raise TidyError(f"经 SOCKS5 代理连接失败 ({mask_import_url(cur_url)}): {exc}", status=502) from exc
-            elif proxy_spec.type == "http":
+                try:
+                    conn = open_https_connection(host, port, proxy_spec, timeout=timeout, ssl_context=ssl_ctx)
+                except Exception as exc:
+                    raise TidyError(f"经代理连接远程地址失败 ({mask_import_url(cur_url)}): {exc}", status=502) from exc
+            elif allow_private and proxy_spec.type == "http":
+                target_netloc = f"{host_fmt}:{port}"
                 conn = http.client.HTTPConnection(proxy_spec.host, proxy_spec.port, timeout=timeout)
                 req_target = f"http://{target_netloc}{path_q}"
                 if proxy_spec.has_auth:
@@ -337,7 +273,7 @@ def _open_import_response(
                     cred = base64.b64encode(f"{proxy_spec.user}:{proxy_spec.password}".encode("utf-8")).decode("ascii")
                     headers["Proxy-Authorization"] = f"Basic {cred}"
             else:
-                raise TidyError("代理模式下明文 HTTP 链接不受支持，请使用 HTTPS 地址", status=400)
+                raise TidyError("安全拦截：代理模式下仅允许 HTTPS 远程地址（如需内网 HTTP 请在 config.json 开启 allow_private_urls）", status=403)
             try:
                 conn.request("GET", req_target, headers=headers)
                 resp = conn.getresponse()

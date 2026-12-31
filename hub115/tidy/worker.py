@@ -998,10 +998,8 @@ def _do_undo_writeback(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int
         raise TidyError("当前未启用有效的离线元数据库", status=412)
     if not mdb_info["writable"]:
         raise TidyError("当前离线元数据库为只读状态，无法撤销沉淀", status=412)
-    if parent.get("metadb_fp") and (mdb_info.get("local_fingerprint") or mdb_info.get("fingerprint")) and parent["metadb_fp"] not in {
-        str(mdb_info.get("local_fingerprint") or ""),
-        str(mdb_info.get("fingerprint") or ""),
-    }:
+    valid_fps = {x for x in (mdb_info.get("local_fingerprint"), mdb_info.get("fingerprint")) if x}
+    if parent.get("metadb_fp") and parent["metadb_fp"] not in valid_fps:
         raise TidyError("当前生效的离线库与该次整理写入时的离线库指纹不一致，已拒绝撤销", status=412)
 
     _hb("undo_wb", 0, 1, f"正在按 run_id={parent['run_id']} 撤销本机叠加层回写与沉淀…", force=True)
@@ -1055,18 +1053,18 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
 
     use_proxy = bool(opts.get("use_proxy", False))
     store = ConfigStore(cfg.config_path)
-    cur_cfg = cfg
-    # 若从自有本地目录（external）切入托管模式（managed），先无损复制已有本机沉淀 ctmdb_local.sqlite
-    mig = migrate_external_local_overlay_if_needed(cur_cfg, log=_emit)
 
+    # 两阶段提交：先完成本批次全部包的下载、审计与落盘，待全部成功后再迁移本机叠加层并单次原子切换 config.json，
+    # 防止多包更新中途取消/失败造成磁盘与内存配置脑裂或 external 模式半迁移丢失指纹包。
     imported_results: list[dict[str, Any]] = []
     extra_keep: set[str] = set()
+    combined_patch: dict[str, Any] = {"mode": "managed"}
     total_items = len(queue)
     for idx, item in enumerate(queue, start=1):
         prefix = f"[{idx}/{total_items}] " if total_items > 1 else ""
         role_zh = "指纹包" if item.get("role") == ROLE_PUBLIC_FP else ("元数据包" if item.get("role") else "公开包")
         res = import_metadb_from_url(
-            cur_cfg,
+            cfg,
             job_id=int(job["id"]) * 10 + idx if total_items > 1 else int(job["id"]),
             url=item["url"],
             expected_sha256=item.get("sha256") or "",
@@ -1077,14 +1075,12 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
             log=_emit,
         )
         role = str(res.get("dataset_role") or "")
-        patch: dict[str, Any] = {"mode": "managed"}
         if role == ROLE_PUBLIC_FP:
-            patch["managed_fp_file"] = res["managed_file"]
+            combined_patch["managed_fp_file"] = res["managed_file"]
         else:
-            patch["managed_file"] = res["managed_file"]
-        cur_cfg = store.update_tidy_metadb(patch)
+            combined_patch["managed_file"] = res["managed_file"]
         extra_keep.add(res["managed_file"])
-        _emit(f"[在线导入完成] {prefix}已原子切换公开数据集 ({role or 'public_meta'}) -> {res['managed_file']}")
+        _emit(f"[在线导入就绪] {prefix}公开数据集校验通过 ({role or 'public_meta'}) -> {res['managed_file']}")
         imported_results.append({
             "managed_file": res["managed_file"],
             "dataset_role": role,
@@ -1094,6 +1090,11 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
             "counts": (res.get("stats") or {}).get("counts") or {},
             "schema": (res.get("stats") or {}).get("schema") or "",
         })
+
+    # 若从自有本地目录（external）切入托管模式（managed），在全部包就绪后无损复制已有本机沉淀 ctmdb_local.sqlite
+    mig = migrate_external_local_overlay_if_needed(cfg, log=_emit)
+    store.update_tidy_metadb(combined_patch)
+    _emit(f"[在线导入完成] 已原子切换公开数据集配置 -> {combined_patch}")
 
     last = imported_results[-1]
     _finish(

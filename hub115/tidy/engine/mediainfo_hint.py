@@ -12,6 +12,7 @@ MediaInfo 刮削辅助特征提取与候选匹配打分（纯标准库，115 云
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -78,8 +79,9 @@ def _to_float(v: Any) -> float:
     try:
         if v is None or v == "":
             return 0.0
-        return float(str(v).strip())
-    except (TypeError, ValueError):
+        f = float(str(v).strip())
+        return f if math.isfinite(f) else 0.0
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -87,8 +89,9 @@ def _to_int(v: Any) -> int:
     try:
         if v is None or v == "":
             return 0
-        return int(float(str(v).strip()))
-    except (TypeError, ValueError):
+        f = float(str(v).strip())
+        return int(f) if math.isfinite(f) else 0
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -220,7 +223,9 @@ def extract_media_hints_from_summary(summary: Mapping[str, Any]) -> dict[str, An
     """从 hub115 MediaProbeStore 已缓存的 summary 字典提取刮削辅助信号（0 流量、0 CLI 开销）。"""
     if not isinstance(summary, Mapping):
         return {}
-    gen = summary.get("general") or {}
+    gen = summary.get("general")
+    if not isinstance(gen, Mapping):
+        gen = {}
     vids = summary.get("videos") or []
     auds = summary.get("audios") or []
     texts = summary.get("texts") or []
@@ -278,9 +283,10 @@ def probe_local_mediainfo(
     """本地文件轻量探测（供独立版 media_tidy 使用，仅读头尾元数据）。"""
     if not filepath or not os.path.isfile(filepath):
         return None
+    abs_path = os.path.abspath(filepath)
     try:
         proc = subprocess.run(
-            [mediainfo_bin, "--Output=JSON", "--ParseSpeed=0", filepath],
+            [mediainfo_bin, "--Output=JSON", "--ParseSpeed=0", abs_path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -386,7 +392,7 @@ def score_media_info_match(
             if rel_dt is not None:
                 if rel_dt > enc_dt + timedelta(days=60):
                     bonus -= 0.28
-            elif release_year is not None and int(release_year) > enc_dt.year + 1:
+            elif release_year is not None and _to_int(release_year) > enc_dt.year + 1:
                 bonus -= 0.25
 
     return bonus

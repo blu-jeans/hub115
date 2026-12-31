@@ -910,7 +910,7 @@ class MediaResolver:
             is_rerelease=is_rerelease,
         )
         rt = rec.get("runtime")
-        if media_info and rt:
+        if media_info:
             mi_b = score_media_info_match(
                 media_info,
                 is_tv=False,
@@ -920,7 +920,11 @@ class MediaResolver:
                 release_year=yr,
             )
             if mi_b <= -0.18:
-                msg = f"片长差异(MI {media_info.get('duration_min')}m vs 豆瓣 {rt}m)"
+                msg = (
+                    f"片长/特征不符(MI {media_info.get('duration_min')}m vs 豆瓣 {rt}m)"
+                    if rt
+                    else "MediaInfo 上映日期或音轨与豆瓣不符"
+                )
                 risks.append(msg)
                 fatal.append(msg)
 
@@ -1690,6 +1694,8 @@ class MediaResolver:
                     )
                     if r and not _should_review(r):
                         return r
+                    if eff_type == "movie":
+                        anchored_douban_rec = drec
                 elif eff_type == "movie":
                     anchored_douban_rec = drec
 
@@ -2083,7 +2089,7 @@ class MediaResolver:
                                 ry,
                                 l2_aliases,
                             )
-                        if not is_tv and not rec.get("tmdb_id") and not rec.get("imdb_id"):
+                        if not is_tv and not rec.get("tmdb_id"):
                             try:
                                 did_k = int(rec["douban_id"])
                             except (TypeError, ValueError):
@@ -2356,6 +2362,23 @@ class MediaResolver:
                         "countries": sorted(regs),
                         "aliases": [cn_t],
                     }
+                    # 强验真：防止纯英文查询在豆瓣返回无关同年份华语片时以 0 相似度穿透兜底
+                    live_titles = [
+                        t for t in [
+                            rec_live.get("title_best_zh"),
+                            rec_live.get("title_douban_zh"),
+                            rec_live.get("title_en"),
+                            rec_live.get("title_original"),
+                            *(rec_live.get("aliases") or ()),
+                        ]
+                        if t
+                    ]
+                    best_live_sim = max(
+                        (title_sim(q, lt) for q, _ in queries for lt in live_titles),
+                        default=0.0,
+                    )
+                    if best_live_sim < 0.85:
+                        continue
                     built_live_db = self._build_from_douban_only(
                         rec_live, queries, plat_hint,
                         status="fixed",
