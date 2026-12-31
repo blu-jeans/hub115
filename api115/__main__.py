@@ -9,6 +9,7 @@ api115 内置命令行工具（python -m api115 <子命令>）。
   tree    平铺导出整棵 115 目录树，可选保存为 .json.gz 快照
   mkdir   幂等创建多级 115 目录并打印叶子 CID
   undo    根据 ops_115_<run_id>.jsonl 逆向无损回滚
+  deleted 查询已彻底删除的文件（ls）、取链（url）或秒传找回（restore）
 """
 
 from __future__ import annotations
@@ -306,6 +307,47 @@ def _cmd_life(args) -> int:
             gate.close()
 
 
+def _non_empty(raw: str) -> str:
+    if not raw.strip():
+        raise argparse.ArgumentTypeError("不能为空")
+    return raw
+
+
+def _cmd_deleted(args) -> int:
+    uid_hint = _peek_cookie_uid(args.cookie)
+    with P115AccountLock(uid_hint, enabled=not args.no_lock):
+        api, gate = create_client(
+            cookie_path=args.cookie,
+            auth_cookie_path=args.auth_cookie,
+            open_token_path=args.open_token,
+            open_app_id=args.open_app_id,
+            cookie_only=True,
+            rate=args.rate,
+            call_log_path=args.call_log,
+            logger=lambda msg: print(msg, file=sys.stderr),
+        )
+        try:
+            if args.action == "ls":
+                cid = _resolve_target_cid(api, args.dir) if args.dir else "0"
+                res = api.deleted_list(args.offset, args.limit, cid=cid, suffix=args.suffix)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[deleted] 共 {res['total']} 条，本页 {len(res['items'])} 条（offset={res['offset']}）")
+                    for it in res["items"]:
+                        print(f"  {it['pickcode']:<18}  {_fmt_size(it['size']):>9}  sha1={it['sha1'][:8] or '-':<8}  {it['name']}")
+            elif args.action == "url":
+                url = api.get_desktop_download_url(args.pickcode)
+                print(json.dumps({"name": url.name, "size": url.size, "sha1": url.sha1, "url": str(url), "headers": url.headers}, ensure_ascii=False, indent=2))
+            else:
+                cid = _resolve_target_cid(api, args.to)
+                res = api.restore_deleted(args.pickcode, pid=cid, name=args.name)
+                print(f"[已找回] {res['name']} ({_fmt_size(res['size'])}) -> cid={cid} file_id={res['file_id']}")
+            return 0
+        finally:
+            gate.close()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "login":
@@ -357,6 +399,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_life.add_argument("--json", action="store_true", help="JSON 格式输出")
     _add_conn_args(p_life)
     p_life.set_defaults(func=_cmd_life)
+
+    p_del = sub.add_parser("deleted", help="查询已彻底删除的文件，取链或秒传找回")
+    del_sub = p_del.add_subparsers(dest="action", required=True)
+    p_dls = del_sub.add_parser("ls", help="按删除前目录/扩展名列出已彻底删除的文件（只读）")
+    p_dls.add_argument("--dir", default="", help="删除前所在目录（CID / 链接 / 路径），默认全部")
+    p_dls.add_argument("--suffix", default="", help="按扩展名过滤，如 mkv")
+    p_dls.add_argument("--offset", type=int, default=0)
+    p_dls.add_argument("--limit", type=int, default=50, help="每页条数（默认 50，上限 1150）")
+    p_dls.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p_durl = del_sub.add_parser("url", help="取回收站或已彻底删除文件的下载直链（只读）")
+    p_durl.add_argument("pickcode")
+    p_dre = del_sub.add_parser("restore", help="秒传找回到指定目录（在网盘新建一个文件，不改动原记录）")
+    p_dre.add_argument("pickcode")
+    p_dre.add_argument("--to", required=True, type=_non_empty, help="目标目录（CID / 链接 / 路径）")
+    p_dre.add_argument("--name", default="", help="找回后的文件名（默认沿用原名）")
+    for p in (p_dls, p_durl, p_dre):
+        _add_conn_args(p)
+        p.set_defaults(func=_cmd_deleted)
 
     args = ap.parse_args(raw_argv)
     try:
