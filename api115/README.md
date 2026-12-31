@@ -223,6 +223,7 @@ python3 -m api115 ls "https://115.com/storage/allfiles?cid=1234567890123456789"
 python3 -m api115 ls /Media --dirs-only
 
 # 按 SHA1:字节数 探测 115 全站能否秒传（不写入网盘；<1MiB 的项跳过，因为命中会直接建文件）
+# 遇风控不重试（probe_sha1），立即停止剩余项并以非零状态退出
 python3 -m api115 probe 0123456789ABCDEF0123456789ABCDEF01234567:1073741824 --json
 
 # 平铺导出整棵目录树并保存快照

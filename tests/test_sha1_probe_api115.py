@@ -8,7 +8,7 @@ import io
 import unittest
 from unittest import mock
 
-from api115 import BatchError, P115ApiClient
+from api115 import BatchError, HttpApiError, P115ApiClient
 from api115.__main__ import main
 
 
@@ -60,6 +60,49 @@ class TestProbeSha1(unittest.TestCase):
         self.assertIn("跳过", out.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(["probe", "xyz:1", "--no-lock"]), 2)
+
+
+class _RiskThenMiss(_Cookie):
+    def __init__(self, first):
+        super().__init__(1)
+        self.first = first
+
+    def rapid_upload_round(self, **kwargs):
+        res = super().rapid_upload_round(**kwargs)
+        if len(self.rounds) > 1:
+            return res
+        if isinstance(self.first, Exception):
+            raise self.first
+        return self.first
+
+
+def _risk_responses():
+    return (
+        HttpApiError("HTTP 429 (POST initupload)", status_code=429, non_json=True),
+        HttpApiError("HTTP 405 (POST initupload)", status_code=405, non_json=True),
+        {"state": False, "status": 0, "statusmsg": "操作过于频繁"},
+    )
+
+
+class TestProbeRiskControl(unittest.TestCase):
+    def test_cli_stops_on_first_risk_without_retry(self):
+        for first in _risk_responses():
+            with self.subTest(first=str(first)):
+                cookie = _RiskThenMiss(first)
+                api = _make_api(cookie)
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch("api115.__main__.create_client", return_value=(api, mock.Mock())), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = main(["probe", "a" * 40 + ":1048576", "b" * 40 + ":1048576", "--no-lock"])
+                self.assertEqual((code, len(cookie.rounds), out.getvalue()), (2, 1, ""))
+                self.assertIn("风控", err.getvalue())
+                api.gate.pause.hit.assert_called_once()
+
+    def test_rapid_upload_still_retries_after_risk(self):
+        for first in _risk_responses():
+            with self.subTest(first=str(first)):
+                cookie = _RiskThenMiss(first)
+                res = _make_api(cookie).rapid_upload(filename="f", sha1="a" * 40, filesize=1 << 20)
+                self.assertEqual((res["status"], len(cookie.rounds)), (1, 2))
 
 
 if __name__ == "__main__":
