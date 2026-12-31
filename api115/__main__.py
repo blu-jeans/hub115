@@ -307,6 +307,12 @@ def _cmd_life(args) -> int:
             gate.close()
 
 
+def _non_empty(raw: str) -> str:
+    if not raw.strip():
+        raise argparse.ArgumentTypeError("不能为空")
+    return raw
+
+
 def _cmd_deleted(args) -> int:
     uid_hint = _peek_cookie_uid(args.cookie)
     with P115AccountLock(uid_hint, enabled=not args.no_lock):
@@ -406,7 +412,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_durl.add_argument("pickcode")
     p_dre = del_sub.add_parser("restore", help="秒传找回到指定目录（在网盘新建一个文件，不改动原记录）")
     p_dre.add_argument("pickcode")
-    p_dre.add_argument("--to", required=True, help="目标目录（CID / 链接 / 路径）")
+    p_dre.add_argument("--to", required=True, type=_non_empty, help="目标目录（CID / 链接 / 路径）")
     p_dre.add_argument("--name", default="", help="找回后的文件名（默认沿用原名）")
     for p in (p_dls, p_durl, p_dre):
         _add_conn_args(p)

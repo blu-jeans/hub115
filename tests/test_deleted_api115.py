@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import unittest
 import urllib.parse
 from unittest import mock
 
 from api115 import BatchError, NativeCookieClient, P115ApiClient, P115URL
+from api115.__main__ import main
 from api115.cipher import aes_cbc_decrypt
 
 
@@ -56,6 +59,15 @@ class TestDeletedList(unittest.TestCase):
         query = api.cookie_client.queries[0]
         self.assertEqual((query["aid"], query["cid"], query["offset"], query["limit"], query["suffix"]), (120, "0", 5, 1150, "mkv"))
 
+    def test_listing_does_not_record_open_time(self):
+        api = _make_api()
+        api.cookie_client = NativeCookieClient("UID=1_A1_1; CID=x; SEID=y")
+        resp = {"state": True, "aid": "120", "cid": "42", "count": 0, "data": []}
+        with mock.patch.object(api.cookie_client, "_request", return_value=resp) as req:
+            api.deleted_list(cid="42")
+        params = req.call_args.kwargs["params"]
+        self.assertEqual((params["aid"], params["cid"], params["record_open_time"]), (120, "42", 0))
+
     def test_rejects_response_for_other_area_or_dir(self):
         api = _make_api()
         for aid, cid in (("1", "42"), ("120", "0")):
@@ -84,6 +96,16 @@ class TestRestoreDeleted(unittest.TestCase):
         with self.assertRaises(BatchError):
             api.restore_deleted("abc", pid="5")
         self.assertEqual(len(api.cookie_client.rounds), 1)
+
+    def test_cli_rejects_empty_destination(self):
+        for dest in ("", "  "):
+            err = io.StringIO()
+            with mock.patch("api115.__main__.create_client") as factory, contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    main(["deleted", "restore", "abc", "--to", dest, "--no-lock"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--to", err.getvalue())
+            factory.assert_not_called()
 
 
 class TestDesktopDownloadUrl(unittest.TestCase):

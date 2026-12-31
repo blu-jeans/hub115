@@ -2177,7 +2177,7 @@ class P115ApiClient:
         """
         off = max(0, int(offset))
         lim = max(1, min(int(limit), DEFAULT_FILES_PAGE_SIZE))
-        query: dict[str, Any] = {"aid": 120, "cid": str(cid or "0"), "show_dir": 0, "offset": off, "limit": lim, "o": "user_ptime", "asc": 0}
+        query: dict[str, Any] = {"aid": 120, "cid": str(cid or "0"), "show_dir": 0, "offset": off, "limit": lim, "o": "user_ptime", "asc": 0, "record_open_time": 0}
         if suffix:
             query["suffix"] = str(suffix).lstrip(".")
         resp = self._call_cookie("fs_files_deleted", lambda c: c.fs_files, query, idempotent=True)
