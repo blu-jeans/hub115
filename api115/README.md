@@ -238,6 +238,10 @@ python3 -m api115 whoami --mint-open
 python3 -m api115 ls "https://115.com/storage/allfiles?cid=1234567890123456789"
 python3 -m api115 ls /Media --dirs-only
 
+# 按 SHA1:字节数 探测 115 全站能否秒传（不写入网盘；<1MiB 的项跳过，因为命中会直接建文件）
+# 遇风控不重试（probe_sha1），立即停止剩余项并以非零状态退出
+python3 -m api115 probe 0123456789ABCDEF0123456789ABCDEF01234567:1073741824 --json
+
 # 平铺导出整棵目录树并保存快照
 python3 -m api115 tree 1234567890123456789 --out /tmp/tree.json.gz
 
@@ -266,6 +270,7 @@ python3 -m api115 undo tidy_reports/ops_115_20261210_180000.jsonl
 | `batch_copy(fids, dst_cid, nodupli=1)` | 批量复制（50,000/批） | OpenAPI `fs_copy_open` |
 | `batch_delete(fids, chunk_size=200)` | 串行批量删除（200/批防超时） | OpenAPI `fs_delete_open` |
 | `search_files(keyword, cid="0")` | 目录子树关键词搜索 | OpenAPI `fs_search_open` |
+| `probe_sha1(sha1, size)` | 全站秒传探测，不写入网盘（仅 >= 1 MiB） | **Cookie 秒传第一轮** |
 | `get_user_info()` | 查询账号空间与会员信息 | OpenAPI `user_info_open` |
 | `get_download_url(pickcode, user_agent=None)` | 获取 302 下载直链及必需请求头 | OpenAPI `download_url_open`（回退 Cookie M115 RSA） |
 | `read_small_file(pickcode, max_bytes=65536)` | Range GET 读取小文件（如 NFO/字幕） | OpenAPI `download_url_open` |

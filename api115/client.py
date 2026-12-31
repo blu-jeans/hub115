@@ -86,6 +86,7 @@ COOKIE_BATCH_RENAME_THRESHOLD = 5
 OPEN_MOVE_CHUNK = 50_000
 OPEN_DELETE_CHUNK = 200
 DEFAULT_FILES_PAGE_SIZE = 1150
+PROBE_MIN_SIZE = 1 << 20
 DEFAULT_FOLDERS_PAGE_SIZE = 5000
 
 _VIDEO_PLAY_EXTS: frozenset[str] = frozenset({
@@ -479,12 +480,13 @@ class P115ApiClient:
                     time.sleep(min(2.0 * attempt, 6.0))
         raise BatchError(f"OpenAPI {api_name} 重试耗尽: {last_err}")
 
-    def _call_cookie(self, api_name: str, fn_getter, *args, idempotent: bool = True, **kwargs) -> dict[str, Any]:
+    def _call_cookie(self, api_name: str, fn_getter, *args, idempotent: bool = True, risk_retry: bool = True, **kwargs) -> dict[str, Any]:
         """受限速、风控暂停与双 Cookie 自动续登保护的 Cookie 接口调用（续登不消耗业务重试次数）。"""
         last_err: Optional[Exception] = None
         relogged_once = False
         max_attempts = max(1, int(self.retries or 1))
         attempt = 0
+        risk_step = 1 if risk_retry else max_attempts
         while attempt < max_attempts:
             seen_gen = self.relogin_mgr.generation if self.relogin_mgr is not None else 0
             try:
@@ -511,7 +513,7 @@ class P115ApiClient:
                 if RISK_PAT.search(err_txt):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = RuntimeError(f"Cookie {api_name} 触发风控: {err_txt}")
-                    attempt += 1
+                    attempt += risk_step
                     continue
                 raise _business_error(f"Cookie {api_name} 失败: {err_txt}", resp)
             except (BudgetExceededError, BatchFatalError, FileNotFoundError, IsADirectoryError, TypeError, AttributeError, ValueError):
@@ -534,7 +536,7 @@ class P115ApiClient:
                 if RISK_PAT.search(msg):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
-                    attempt += 1
+                    attempt += risk_step
                     if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控/限流: {exc}") from exc
@@ -556,7 +558,7 @@ class P115ApiClient:
                     raise BatchError(f"Cookie {api_name} HTTP 异常: {exc}") from exc
                 if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
-                    attempt += 1
+                    attempt += risk_step
                     if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控/限流: {exc}") from exc
@@ -580,7 +582,7 @@ class P115ApiClient:
                 if RISK_PAT.search(msg):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
-                    attempt += 1
+                    attempt += risk_step
                     if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控: {exc}") from exc
@@ -2677,6 +2679,28 @@ class P115ApiClient:
         if isinstance(resp, Mapping) and resp.get("found") and isinstance(resp.get("data"), Mapping):
             return dict(resp["data"])
         return None
+
+    def probe_sha1(self, sha1: str, size: int) -> dict[str, Any]:
+        """
+        探测 115 全站（不限本账号）是否存有 sha1+size 对应内容，不写入网盘：只发 initupload 第一轮，
+        status=7（要求二次区间校验）即命中，status=1 未命中。
+        小于 PROBE_MIN_SIZE 时服务端命中会直接建文件（status=2），故拒绝。
+        """
+        if int(size) < PROBE_MIN_SIZE:
+            raise ValueError(f"probe_sha1 仅支持 >= {PROBE_MIN_SIZE} 字节的文件（更小的文件命中时 115 会直接建文件）: {size}")
+        res = self._call_cookie(
+            "rapid_probe",
+            lambda c: c.rapid_upload_round,
+            filename="probe",
+            sha1=sha1,
+            filesize=int(size),
+            idempotent=False,
+            risk_retry=False,
+        )
+        status = int(res.get("status") or 0)
+        if status not in (1, 7):
+            raise BatchError(f"秒传探测返回意外状态 status={status} file_id={res.get('file_id') or ''} {res.get('statusmsg') or ''}")
+        return {"sha1": str(sha1).strip().upper(), "size": int(size), "exists": status == 7}
 
     def rapid_upload(
         self,
